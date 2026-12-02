@@ -634,6 +634,14 @@ export default function ChoreographyApp() {
   const [loopB, setLoopB] = useState(null);
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [deleteFeedback, setDeleteFeedback] = useState(null);
+  // Aviso grande y visible de lo que pasó al tocar un botón (borrar, deshacer, rehacer)
+  const [toast, setToast] = useState(null); // { text, kind: 'ok'|'warn'|'info', actionLabel?, action? }
+  const toastTimerRef = useRef(null);
+  const showToast = (text, kind = 'info', actionLabel = null, action = null, ms = 3200) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ text, kind, actionLabel, action });
+    toastTimerRef.current = setTimeout(() => setToast(null), ms);
+  };
 
   const audioRef = useRef(null);
   const lastFrameRef = useRef(0);
@@ -669,25 +677,34 @@ export default function ChoreographyApp() {
     setFuture([]); // cualquier acción nueva invalida la pila de "rehacer"
   };
 
+  // Deshacer / rehacer sin efectos dentro de los "updaters" de React (más firme en tablets y en modo concurrente)
   const undo = () => {
-    setHistory((h) => {
-      if (h.length === 0) return h;
-      const last = h[h.length - 1];
-      setFuture((f) => [...f, snapshotState()].slice(-40));
-      applySnapshot(last);
-      return h.slice(0, -1);
-    });
+    if (history.length === 0) {
+      showToast('No hay nada para deshacer (el historial empieza cada vez que abrís la app)', 'warn');
+      return;
+    }
+    const last = history[history.length - 1];
+    setFuture((f) => [...f, snapshotState()].slice(-40));
+    setHistory(history.slice(0, -1));
+    applySnapshot(last);
+    showToast('↶ Deshecho', 'ok', 'REHACER', () => redoRef.current && redoRef.current(), 2200);
   };
 
   const redo = () => {
-    setFuture((f) => {
-      if (f.length === 0) return f;
-      const next = f[f.length - 1];
-      setHistory((h) => [...h, snapshotState()].slice(-40));
-      applySnapshot(next);
-      return f.slice(0, -1);
-    });
+    if (future.length === 0) {
+      showToast('No hay nada para rehacer', 'warn');
+      return;
+    }
+    const next = future[future.length - 1];
+    setHistory((h) => [...h, snapshotState()].slice(-40));
+    setFuture(future.slice(0, -1));
+    applySnapshot(next);
+    showToast('↷ Rehecho', 'ok', null, null, 1800);
   };
+  const redoRef = useRef(null);
+  redoRef.current = redo;
+  const undoRef = useRef(null);
+  undoRef.current = undo;
 
   // ---- Guardado ----
   // 1) Autoguardado silencioso en window.storage (disponible dentro de Artifacts de Claude.ai).
@@ -1007,12 +1024,12 @@ export default function ChoreographyApp() {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.code === 'Space' && step === 3) { e.preventDefault(); setPlaying((p) => !p); }
       if (e.key === 'Delete' && selected && selected.type !== 'stage') deleteCurrentKeyframe();
-      if ((e.key === 'z' || e.key === 'Z') && (e.ctrlKey || e.metaKey) && !e.shiftKey) { e.preventDefault(); undo(); }
-      if (((e.key === 'z' || e.key === 'Z') && (e.ctrlKey || e.metaKey) && e.shiftKey) || ((e.key === 'y' || e.key === 'Y') && (e.ctrlKey || e.metaKey))) { e.preventDefault(); redo(); }
+      if ((e.key === 'z' || e.key === 'Z') && (e.ctrlKey || e.metaKey) && !e.shiftKey) { e.preventDefault(); if (undoRef.current) undoRef.current(); }
+      if (((e.key === 'z' || e.key === 'Z') && (e.ctrlKey || e.metaKey) && e.shiftKey) || ((e.key === 'y' || e.key === 'Y') && (e.ctrlKey || e.metaKey))) { e.preventDefault(); if (redoRef.current) redoRef.current(); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selected, currentTime, keyframes, step, history]);
+  }, [selected, currentTime, keyframes, step, history, future]);
 
   const interp = (entityType, entityId, time) => {
     const kfs = keyframes
@@ -1071,12 +1088,15 @@ export default function ChoreographyApp() {
   };
 
   const deleteCurrentKeyframe = () => {
-    if (!selected || selected.type === 'stage') return;
+    if (!selected || selected.type === 'stage') {
+      showToast('Primero elegí un bailarín o una luz (☰ ELENCO o 💡 LUCES)', 'warn');
+      return;
+    }
     const RADIUS = 0.5; // segundos: busca la marca más cercana, no exige estar exactamente encima
+    const who = selected.type === 'dancer' ? (dancers.find((d) => d.id === selected.id)?.name || 'el bailarín') : (lights.find((l) => l.id === selected.id)?.name || 'la luz');
     const candidates = keyframes.filter((k) => k.entityType === selected.type && k.entityId === selected.id);
     if (candidates.length === 0) {
-      setDeleteFeedback('Este bailarín/luz no tiene marcas todavía');
-      setTimeout(() => setDeleteFeedback(null), 1800);
+      showToast(`${who} no tiene marcas todavía`, 'warn');
       return;
     }
     let nearest = null, nearestDist = Infinity;
@@ -1085,14 +1105,14 @@ export default function ChoreographyApp() {
       if (dist < nearestDist) { nearestDist = dist; nearest = k; }
     }
     if (!nearest || nearestDist > RADIUS) {
-      setDeleteFeedback(`Sin marca cercana (la más próxima está a ${nearestDist.toFixed(1)}s)`);
-      setTimeout(() => setDeleteFeedback(null), 1800);
+      const target = nearest;
+      showToast(`No hay una marca de ${who} en ${fmt(currentTime)}. La más cercana está en ${fmt(target.time)}.`, 'warn',
+        'IR A ESA MARCA', () => { setPlaying(false); setCurrentTime(target.time); }, 5000);
       return;
     }
     pushHistory();
     setKeyframes((kfs) => kfs.filter((k) => k.id !== nearest.id));
-    setDeleteFeedback(`Marca en ${nearest.time.toFixed(1)}s borrada`);
-    setTimeout(() => setDeleteFeedback(null), 1500);
+    showToast(`✕ Marca de ${who} en ${fmt(nearest.time)} borrada`, 'ok', 'DESHACER', () => undoRef.current && undoRef.current(), 4000);
   };
 
   const stagePointFromClient = (clientX, clientY, snapStep = 0.5) => {
@@ -2139,6 +2159,20 @@ export default function ChoreographyApp() {
             </div>
           </div>
         )}
+        {toast && (
+          <div role="status" aria-live="polite" className="app-toast"
+            style={{ ...GLASS, position: 'fixed', left: '50%', transform: 'translateX(-50%)', bottom: 'calc(env(safe-area-inset-bottom, 0px) + 128px)', zIndex: 120,
+              maxWidth: 'min(620px, calc(100vw - 32px))', borderRadius: 18, padding: '12px 14px 12px 18px', display: 'flex', alignItems: 'center', gap: 12,
+              border: '1px solid ' + (toast.kind === 'warn' ? 'rgba(252,211,77,.55)' : toast.kind === 'ok' ? 'rgba(94,234,212,.5)' : 'rgba(255,255,255,.15)') }}>
+            <span style={{ fontSize: 14, fontWeight: 600, color: toast.kind === 'warn' ? '#fcd34d' : '#f2e9db' }}>{toast.text}</span>
+            {toast.action && (
+              <button onClick={() => { const a = toast.action; setToast(null); a(); }} className="mono"
+                style={{ flexShrink: 0, background: 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)', color: '#0a0910', border: 'none', padding: '9px 12px', borderRadius: 12, fontSize: 10, fontWeight: 800, letterSpacing: '0.1em', cursor: 'pointer' }}>
+                {toast.actionLabel}
+              </button>
+            )}
+          </div>
+        )}
         {step === 3 && presetSheet && (
           <PresetSheet sheet={presetSheet} setSheet={setPresetSheet} dancersCount={dancers.length} timeLabel={fmt(currentTime)}
             onApply={applyPreset} onClose={() => setPresetSheet(null)} wide={isDesktop} />
@@ -2667,6 +2701,10 @@ export default function ChoreographyApp() {
                             style={{ display: 'flex', alignItems: 'center', gap: 6, background: recording ? '#ff5470' : 'rgba(255,84,112,0.08)', color: recording ? '#fff' : '#ff6b81', border: '1px solid ' + (recording ? '#ff5470' : 'rgba(255,84,112,.4)'), padding: '10px 14px', borderRadius: 20, fontSize: 10, letterSpacing: '0.12em', fontWeight: 700, cursor: 'pointer', opacity: (!selected || selected.type === 'stage') ? 0.4 : 1 }}>
                             <span style={{ width: 9, height: 9, borderRadius: recording ? 2 : 5, background: recording ? '#fff' : '#ff6b81' }} />
                             {recording ? 'GRABANDO…' : 'GRABAR'}
+                          </button>
+                          <button onClick={deleteCurrentKeyframe} className="mono transport-delete" title="Borrar la marca del seleccionado más cercana a este momento"
+                            style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'rgba(255,135,135,0.08)', color: '#ff8787', border: '1px solid rgba(255,135,135,.4)', padding: '10px 14px', borderRadius: 20, fontSize: 10, letterSpacing: '0.12em', fontWeight: 700, cursor: 'pointer' }}>
+                            ✕ MARCA
                           </button>
                           <MiniScrub duration={duration} currentTime={currentTime} magnet={magnet} snap={snapToBeat}
                             marks={selD ? selTrack.map((k) => k.time) : []} color={selD?.color || '#c084fc'}
@@ -3241,6 +3279,10 @@ function MiniScrub({ duration, currentTime, onScrub, marks = [], formationTimes 
     const r = ref.current?.getBoundingClientRect();
     if (!r || r.width === 0) return currentTime;
     const t = Math.max(0, Math.min(duration, ((clientX - r.left) / r.width) * duration));
+    // Si el dedo cae cerca de una marca (≤ 16 px), el tiempo se pega exactamente a esa marca
+    let best = null, bestPx = 16;
+    for (const m of marks) { const px = Math.abs(((m - t) / duration) * r.width); if (px <= bestPx) { bestPx = px; best = m; } }
+    if (best !== null) return best;
     return magnet ? snap(t) : t;
   };
   const onPointerDown = (e) => {
