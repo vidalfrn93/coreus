@@ -400,6 +400,19 @@ function convexHull(points) {
 // encuentra los picos (onsets — golpes, bombo, acentos) y busca el intervalo entre picos que
 // más se repite. Es una heurística simple (no un algoritmo de nivel profesional), pero da un
 // punto de partida real en vez de que el coreógrafo tenga que adivinar el BPM a mano.
+// Safari en iPad reproduce mal un audio de varios MB en una URL "data:". Lo pasamos a un Blob en memoria.
+function dataUrlToObjectUrl(dataUrl) {
+  try {
+    const m = /^data:([^;,]*)(;base64)?,/.exec(dataUrl || '');
+    if (!m) return dataUrl;
+    const body = dataUrl.slice(m[0].length);
+    let bytes;
+    if (m[2]) { const bin = atob(body); bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); }
+    else bytes = new TextEncoder().encode(decodeURIComponent(body));
+    return URL.createObjectURL(new Blob([bytes], { type: m[1] || 'audio/mpeg' }));
+  } catch (e) { return dataUrl; }
+}
+
 async function detectBPM(file) {
   try {
     const arrayBuffer = await file.arrayBuffer();
@@ -644,6 +657,9 @@ export default function ChoreographyApp() {
   };
 
   const audioRef = useRef(null);
+  const audioFailedRef = useRef(false);
+  const audioUrlRef = useRef(null);
+  audioUrlRef.current = audioUrl;
   const lastFrameRef = useRef(0);
   const stageRef = useRef(null);
   const lastSampleRef = useRef(0);
@@ -735,7 +751,7 @@ export default function ChoreographyApp() {
     if (typeof data.bpm === 'number') setBpm(data.bpm);
     if (typeof data.songName === 'string') setSongName(data.songName);
     if (typeof data.generalNotes === 'string') setGeneralNotes(data.generalNotes);
-    if (typeof data.audioDataUrl === 'string') { setAudioDataUrl(data.audioDataUrl); setAudioUrl(data.audioDataUrl); }
+    if (typeof data.audioDataUrl === 'string') { setAudioDataUrl(data.audioDataUrl); setAudioUrl(dataUrlToObjectUrl(data.audioDataUrl)); }
   };
 
   // Restaurar autoguardado al abrir (una sola vez)
@@ -990,9 +1006,18 @@ export default function ChoreographyApp() {
     const tick = (now) => {
       const dt = (now - lastFrameRef.current) / 1000;
       lastFrameRef.current = now;
+      const au = audioRef.current;
+      const useAudio = au && audioUrlRef.current && !au.error && !audioFailedRef.current;
       setCurrentTime((t) => {
-        const nt = t + dt;
+        let nt;
+        if (useAudio) {
+          // Con canción: la canción manda el tiempo. Mientras arranca o carga (iPad tarda un poco), se espera.
+          nt = (!au.paused && au.readyState >= 2) ? au.currentTime : t;
+        } else {
+          nt = t + dt;
+        }
         if (!recording && loopEnabled && loopA !== null && loopB !== null && loopB > loopA && nt >= loopB) {
+          if (useAudio) { try { au.currentTime = loopA; } catch (e) {} }
           return loopA;
         }
         if (nt >= duration) { setPlaying(false); if (recording) stopRecordingAndSimplify(); return duration; }
@@ -1007,16 +1032,18 @@ export default function ChoreographyApp() {
   useEffect(() => {
     const a = audioRef.current;
     if (!a || !audioUrl) return;
-    if (playing) a.play().catch(() => {}); else a.pause();
+    if (playing) { audioFailedRef.current = false; a.play().catch(() => { audioFailedRef.current = true; }); } else a.pause();
   }, [playing, audioUrl]);
 
   useEffect(() => {
     const a = audioRef.current;
     if (!a || !audioUrl) return;
-    if (Math.abs(a.currentTime - currentTime) > 0.25) {
+    // Pausado: la canción sigue al cursor. Sonando: sólo si hubo un salto grande (tocar la barra, loop).
+    const diff = Math.abs(a.currentTime - currentTime);
+    if ((!playing && diff > 0.05) || (playing && diff > 1.2)) {
       try { a.currentTime = currentTime; } catch {}
     }
-  }, [currentTime, audioUrl]);
+  }, [currentTime, audioUrl, playing]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -1569,7 +1596,12 @@ export default function ChoreographyApp() {
 
   const onAudioUpload = (e) => {
     const file = e.target.files?.[0];
+    try { e.target.value = ''; } catch (err) { /* nada */ }
     if (!file) return;
+    audioFailedRef.current = false;
+    setPlaying(false);
+    setCurrentTime(0);
+    showToast(`🎵 Cargando “${file.name}”…`, 'info', null, null, 2500);
     const url = URL.createObjectURL(file);
     setAudioUrl(url);
     setSongName(file.name.replace(/\.[^.]+$/, ''));
@@ -1899,7 +1931,7 @@ export default function ChoreographyApp() {
                 <div style={{ width: 1, height: 20, background: '#272238', margin: '0 4px' }} />
                 <label className="mono btn" style={{ fontSize: 10, letterSpacing: '0.1em', padding: '7px 12px', border: '1px solid #2a2440', borderRadius: 8, color: '#f2e9db', cursor: 'pointer' }}>
                   🎵 CARGAR CANCIÓN
-                  <input type="file" accept="audio/*" onChange={onAudioUpload} style={{ display: 'none' }} />
+                  <input type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.mp4" onChange={onAudioUpload} style={{ display: 'none' }} />
                 </label>
                 {detectingBpm && (
                   <span className="mono" style={{ fontSize: 9, color: '#7dd3fc', letterSpacing: '0.05em' }}>⏳ detectando tempo…</span>
@@ -2622,6 +2654,11 @@ export default function ChoreographyApp() {
                                 ⚠ {crossings.length} {crossings.length === 1 ? 'CRUCE' : 'CRUCES'}
                               </button>
                             )}
+                            <label className="mono stage-song" title="Cargar la canción (MP3 o M4A)"
+                              style={{ background: '#17141f', color: songName ? '#7dd3fc' : '#f2e9db', border: '1px solid #2a2440', padding: '8px 12px', borderRadius: 18, fontSize: 10, letterSpacing: '0.08em', cursor: 'pointer', fontWeight: 700, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              🎵 {songName ? songName : 'CANCIÓN'}
+                              <input type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.mp4" onChange={onAudioUpload} style={{ display: 'none' }} />
+                            </label>
                             <span className="mono" style={{ fontSize: 10, color: saveStatus === 'error' ? '#ff8787' : '#51cf66', letterSpacing: '0.1em' }}>{saveStatus === 'error' ? '⚠ SIN GUARDAR' : '● GUARDADO'}</span>
                             <button onClick={() => { enterStageMode(false); setOpenDrawer(null); }} className="mono btn stage-exit"
                               style={{ background: '#17141f', color: '#f2e9db', border: '1px solid #2a2440', padding: '8px 12px', borderRadius: 18, fontSize: 10, letterSpacing: '0.1em', cursor: 'pointer', fontWeight: 700 }}>⤡ SALIR</button>
@@ -2902,7 +2939,7 @@ export default function ChoreographyApp() {
           </footer>
         )}
 
-        {audioUrl && <audio ref={audioRef} src={audioUrl} preload="auto" />}
+        {audioUrl && <audio ref={audioRef} src={audioUrl} preload="auto" playsInline onError={() => { audioFailedRef.current = true; showToast('Esta tablet no puede reproducir ese archivo. Probá con MP3 o M4A.', 'warn', null, null, 6000); }} />}
       </div>
       )}
     </>
@@ -5282,8 +5319,10 @@ function DancerModeApp({ onExit }) {
     const tick = (now) => {
       const dt = (now - lastFrameRef.current) / 1000;
       lastFrameRef.current = now;
+      const au = dAudioRef.current;
+      const useAudio = au && au.src && !au.error;
       setCurrentTime((t) => {
-        const nt = t + dt * speedRef.current;
+        const nt = useAudio ? ((!au.paused && au.readyState >= 2) ? au.currentTime : t) : t + dt * speedRef.current;
         const lp = loopRef.current;
         if (lp && nt >= lp.b) {
           const a = dAudioRef.current; if (a) { try { a.currentTime = lp.a; } catch (e) {} }
@@ -5299,14 +5338,15 @@ function DancerModeApp({ onExit }) {
   }, [playing, duration]);
 
   // Canción en el modo bailarín (si el coreógrafo la guardó con la pieza): sigue el play, la velocidad y el loop
-  const dAudioUrl = projectData?.audioDataUrl || null;
+  const dAudioUrl = useMemo(() => (projectData?.audioDataUrl ? dataUrlToObjectUrl(projectData.audioDataUrl) : null), [projectData?.audioDataUrl]);
   useEffect(() => { const a = dAudioRef.current; if (a) { a.playbackRate = speed; try { a.preservesPitch = true; a.webkitPreservesPitch = true; } catch (e) {} } }, [speed, dAudioUrl]);
   useEffect(() => { const a = dAudioRef.current; if (!a || !dAudioUrl) return; if (!playing) a.pause(); }, [playing, dAudioUrl]);
   useEffect(() => {
     const a = dAudioRef.current;
     if (!a || !dAudioUrl) return;
-    if (Math.abs(a.currentTime - currentTime) > 0.3) { try { a.currentTime = currentTime; } catch (e) {} }
-  }, [currentTime, dAudioUrl]);
+    const diff = Math.abs(a.currentTime - currentTime);
+    if ((!playing && diff > 0.05) || (playing && diff > 1.2)) { try { a.currentTime = currentTime; } catch (e) {} }
+  }, [currentTime, dAudioUrl, playing]);
   const togglePlayD = () => {
     const a = dAudioRef.current;
     if (a && dAudioUrl) {
@@ -5702,7 +5742,7 @@ function DancerModeApp({ onExit }) {
         <p className="mono" style={{ fontSize: 9, color: '#57516c', marginTop: 8, textAlign: 'center' }}>
           {dAudioUrl ? `Solo lectura · con la canción de la pieza · velocidad ${speed}× · barra espaciadora para play/pausa` : 'Solo lectura · sin sonido (el coreógrafo no guardó la canción con la pieza) · barra espaciadora para play/pausa'}
         </p>
-        {dAudioUrl && <audio ref={dAudioRef} src={dAudioUrl} preload="auto" />}
+        {dAudioUrl && <audio ref={dAudioRef} src={dAudioUrl} preload="auto" playsInline />}
       </div>
     </div>
   );
