@@ -61,6 +61,17 @@ estaban en `localStorage` se migran solos.
 - **Modo bailarín**: count gigante, instrucción "AHORA", loop de la frase, velocidad 0.5×/0.75×/1×,
   espejo y ±2 counts. Si la pieza tiene la canción guardada, suena también acá.
 
+## 5. Movimiento por formaciones y tutorial (diciembre 2026)
+
+- **Formaciones**: la coreo es una secuencia de cuadros. ＋ FORMACIÓN copia la actual 8 counts después y se arrastra solo a quien cambia; la app arma los traslados.
+- **Arrastre directo** de bailarines (sin seleccionar antes), **⬚ LAZO** para mover a varios juntos y **〰 TRAZO** para dibujar recorridos.
+- **Barra de counts** (frases de 8) con opción de volver a segundos.
+- **⇄ TRANSICIÓN**: juntos, canon u ola, "llegan en N counts", suave, evitar choques, correr la formación.
+- **✦ FORMAS** con reparto **automático** (método húngaro: menor recorrido total) o **manual** (lugar → bailarín).
+- **Acomodar**: en fila, en columna, repartir, espejar, flechitas de 10 cm, espejo con pareja; imán a la grilla.
+- **Tutorial**: bienvenida, recorrido inicial y 10 guías por tema que se practican en la app; ayudas de primera vez.
+- Datos nuevos en las marcas (compatibles con proyectos viejos): `win` (ventana de movimiento del tramo) y `via` (punto de paso de un trazo o grabación, no cuenta como formación).
+
 ## Desarrollo local
 
 ```bash

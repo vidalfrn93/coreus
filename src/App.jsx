@@ -191,6 +191,20 @@ function arcLength(a, b) {
 // ================ DISEÑO 2026: cálculos puros (formaciones, cruces, balance, presets) ================
 
 // Interpolación de una lista de marcas YA ORDENADAS (misma lógica que interp(): suave + curva).
+// Progreso de un tramo a→b en el tiempo dado. "win" (en la marca de llegada) acota el movimiento a una
+// ventana [inicio, fin] (fracciones del tramo): así un bailarín espera y sale más tarde (canon, ola, "llega en N counts").
+function segProgress(a, b, time) {
+  const span = b.time - a.time || 1;
+  let t = (time - a.time) / span;
+  if (Array.isArray(b.win)) {
+    const [s, e] = b.win;
+    t = e > s ? (t - s) / (e - s) : (t >= e ? 1 : 0);
+  }
+  t = Math.max(0, Math.min(1, t));
+  if (b.ease === 'smooth') t = t * t * (3 - 2 * t);
+  return t;
+}
+
 function interpSorted(kfs, time) {
   if (!kfs || kfs.length === 0) return null;
   if (time <= kfs[0].time) return { x: kfs[0].x, y: kfs[0].y };
@@ -199,9 +213,7 @@ function interpSorted(kfs, time) {
   for (let i = 0; i < kfs.length - 1; i++) {
     const a = kfs[i], b = kfs[i + 1];
     if (time >= a.time && time <= b.time) {
-      const span = b.time - a.time || 1;
-      let t = (time - a.time) / span;
-      if (b.ease === 'smooth') t = t * t * (3 - 2 * t);
+      const t = segProgress(a, b, time);
       if (typeof b.curveX === 'number' && typeof b.curveY === 'number') return bezierPoint(a.x, a.y, b.curveX, b.curveY, b.x, b.y, t);
       return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
     }
@@ -226,13 +238,13 @@ function facingAt(kfs, time) {
 
 // Cruces: dos bailarines a menos de minDist mientras al menos uno se está moviendo.
 // Devuelve un aviso por cada episodio (no uno por cada muestra).
-function detectCrossings(dancers, keyframes, duration, minDist = 0.6, step = 0.1) {
+function detectCrossings(dancers, keyframes, duration, minDist = 0.6, step = 0.1, tStart = 0) {
   const tracks = dancerTracks(dancers, keyframes);
   const ids = dancers.map((d) => d.id).filter((id) => tracks[id].length > 0);
   const out = [];
   const inEpisode = {};
   const prev = {};
-  for (let t = 0; t <= duration + 1e-6; t += step) {
+  for (let t = tStart; t <= duration + 1e-6; t += step) {
     const pos = {};
     ids.forEach((id) => { pos[id] = interpSorted(tracks[id], t); });
     for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
@@ -256,11 +268,19 @@ function detectCrossings(dancers, keyframes, duration, minDist = 0.6, step = 0.1
 // Formaciones: los momentos donde hay marcas de bailarines (agrupados si están a menos de tol segundos).
 function deriveFormations(dancers, keyframes, bpm = 120, tol = 0.3) {
   const tracks = dancerTracks(dancers, keyframes);
-  const times = keyframes.filter((k) => k.entityType === 'dancer' && tracks[k.entityId]).map((k) => k.time).sort((a, b) => a - b);
+  // las marcas de paso ("via": puntos intermedios de un trazo o una grabación) no son formaciones
+  const times = keyframes.filter((k) => k.entityType === 'dancer' && tracks[k.entityId] && !k.via).map((k) => k.time).sort((a, b) => a - b);
   const groups = [];
   times.forEach((t) => { const g = groups[groups.length - 1]; if (g && t - g[g.length - 1] <= tol) g.push(t); else groups.push([t]); });
+  // Es formación si al menos la mitad del elenco tiene marca en ese momento (una marca suelta de un solo
+  // bailarín, o lo que quedó de una grabación vieja, no llena la barra de cuadros)
+  const need = Math.max(1, Math.ceil(dancers.filter((d) => tracks[d.id] && tracks[d.id].length).length / 2));
+  const kept = groups.filter((g) => {
+    const ids = new Set(keyframes.filter((k) => k.entityType === 'dancer' && tracks[k.entityId] && !k.via && k.time >= g[0] - 1e-6 && k.time <= g[g.length - 1] + 1e-6).map((k) => k.entityId));
+    return ids.size >= need;
+  });
   const beat = 60 / (bpm || 120);
-  return groups.map((g, i) => {
+  return kept.map((g, i) => {
     const time = g[0];
     const beatIdx = Math.round(time / beat);
     return {
@@ -346,33 +366,74 @@ function presetSlots(kind, n, { cx, cy, spread = 1.2, rotationDeg = 0, openDeg =
   return pts.map((p) => ({ x: cx + p.x * ca - p.y * sa, y: cy + p.x * sa + p.y * ca }));
 }
 
-// Asigna cada bailarín a un lugar del preset: el principal va al primer lugar (punta de la V, centro),
-// el resto por cercanía (evita cruces innecesarios). Ajusta todo para que quede dentro del escenario.
-function assignPresetPositions(kind, dancersWithPos, opts, gridCols, gridRows) {
-  const n = dancersWithPos.length;
+// Asignación óptima (método húngaro): reparte n bailarines en n lugares minimizando la suma de
+// distancias al cuadrado — cada uno va a un lugar cercano y se evitan cruces innecesarios.
+function hungarian(cost) {
+  const n = cost.length;
+  if (!n) return [];
+  const INF = 1e18, u = new Array(n + 1).fill(0), v = new Array(n + 1).fill(0), p = new Array(n + 1).fill(0), way = new Array(n + 1).fill(0);
+  for (let i = 1; i <= n; i++) {
+    p[0] = i; let j0 = 0;
+    const minv = new Array(n + 1).fill(INF), used = new Array(n + 1).fill(false);
+    do {
+      used[j0] = true; const i0 = p[j0]; let delta = INF, j1 = 0;
+      for (let j = 1; j <= n; j++) if (!used[j]) {
+        const cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+        if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+        if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+      }
+      for (let j = 0; j <= n; j++) { if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta; }
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+  }
+  const res = new Array(n);
+  for (let j = 1; j <= n; j++) if (p[j]) res[p[j] - 1] = j - 1;
+  return res; // res[fila] = columna
+}
+
+// Lugares del preset ya ajustados para que entren en el escenario (con su número de lugar i)
+function fittedPresetSlots(kind, n, opts, gridCols, gridRows) {
   let slots = presetSlots(kind, n, opts);
+  if (!slots.length) return [];
   const minX = Math.min(...slots.map((p) => p.x)), maxX = Math.max(...slots.map((p) => p.x));
   const minY = Math.min(...slots.map((p) => p.y)), maxY = Math.max(...slots.map((p) => p.y));
   let dx = 0, dy = 0;
   if (minX < 0.5) dx = 0.5 - minX; else if (maxX > gridCols - 0.5) dx = gridCols - 0.5 - maxX;
   if (minY < 0.5) dy = 0.5 - minY; else if (maxY > gridRows - 0.5) dy = gridRows - 0.5 - maxY;
-  slots = slots.map((p) => ({ x: Math.round((p.x + dx) * 10) / 10, y: Math.round((p.y + dy) * 10) / 10 }));
-  const free = slots.map((s, i) => ({ ...s, i }));
+  return slots.map((p, i) => ({ x: Math.round((p.x + dx) * 10) / 10, y: Math.round((p.y + dy) * 10) / 10, i }));
+}
+
+// Quién va a cada lugar.
+//  · automático: el reparto con menos recorrido total (opcional: el principal fijo en la punta / adelante al centro)
+//  · manual: lo que eligió el usuario (lugar → bailarín); lo que falte se completa automáticamente
+function assignPresetPositions(kind, dancersWithPos, opts, gridCols, gridRows, { mode = 'auto', pin = true, manual = {} } = {}) {
+  const n = dancersWithPos.length;
+  const slots = fittedPresetSlots(kind, n, opts, gridCols, gridRows);
   const result = {};
-  const order = [...dancersWithPos].sort((a, b) => (a.role === 'principal' ? -1 : 0) - (b.role === 'principal' ? -1 : 0));
-  const principal = order[0]?.role === 'principal' && ['v', 'twolines', 'block', 'line'].includes(kind) ? order.shift() : null;
-  if (principal) {
-    // V: la punta (lugar 0). Línea/bloque/dos líneas: el lugar más centrado y adelante.
-    let best = 0;
-    if (kind !== 'v') best = free.reduce((bi, s, i) => (Math.abs(s.x - opts.cx) - s.y * 0.01 < Math.abs(free[bi].x - opts.cx) - free[bi].y * 0.01 ? i : bi), 0);
-    result[principal.id] = free[best]; free.splice(best, 1);
+  const byId = new Map(dancersWithPos.map((d) => [d.id, d]));
+  let freeSlots = slots.slice();
+  let pending = dancersWithPos.slice();
+  const take = (id, slot) => { result[id] = slot; freeSlots = freeSlots.filter((s) => s.i !== slot.i); pending = pending.filter((d) => d.id !== id); };
+  if (mode === 'manual') {
+    Object.entries(manual).forEach(([si, id]) => {
+      const slot = slots.find((s) => s.i === Number(si));
+      if (slot && byId.has(id) && !(id in result) && freeSlots.some((s) => s.i === slot.i)) take(id, slot);
+    });
+  } else if (pin) {
+    const principal = dancersWithPos.find((d) => d.role === 'principal');
+    if (principal && ['v', 'twolines', 'block', 'line'].includes(kind)) {
+      // V: la punta (lugar 0). Línea, bloque, dos líneas: el lugar más centrado y adelante.
+      let best = slots[0];
+      if (kind !== 'v') best = slots.reduce((b, s) => (Math.abs(s.x - opts.cx) - s.y * 0.01 < Math.abs(b.x - opts.cx) - b.y * 0.01 ? s : b), slots[0]);
+      take(principal.id, best);
+    }
   }
-  const pending = [...order];
-  while (pending.length) {
-    let bi = 0, bj = 0, bd = Infinity;
-    pending.forEach((d, i) => free.forEach((s, j) => { const dd = Math.hypot((d.x ?? opts.cx) - s.x, (d.y ?? opts.cy) - s.y); if (dd < bd) { bd = dd; bi = i; bj = j; } }));
-    result[pending[bi].id] = free[bj];
-    pending.splice(bi, 1); free.splice(bj, 1);
+  if (pending.length) {
+    const cost = pending.map((d) => freeSlots.map((s) => { const dx = (d.x ?? opts.cx) - s.x, dy = (d.y ?? opts.cy) - s.y; return dx * dx + dy * dy; }));
+    const pick = hungarian(cost);
+    const pend = pending.slice(), fs = freeSlots.slice();
+    pend.forEach((d, r) => { if (fs[pick[r]]) take(d.id, fs[pick[r]]); });
   }
   return result;
 }
@@ -401,6 +462,26 @@ function convexHull(points) {
 // más se repite. Es una heurística simple (no un algoritmo de nivel profesional), pero da un
 // punto de partida real en vez de que el coreógrafo tenga que adivinar el BPM a mano.
 // Safari en iPad reproduce mal un audio de varios MB en una URL "data:". Lo pasamos a un Blob en memoria.
+// Coreo de ejemplo: 6 bailarines y 5 formaciones (para probar la app sin cargar nada).
+function demoProject() {
+  const D = [['A', '#ff5470', 'principal'], ['B', '#4dabf7', 'secundario'], ['C', '#51cf66', 'secundario'], ['D', '#ffd43b', 'secundario'], ['E', '#cc5de8', 'secundario'], ['F', '#ff922b', 'secundario']];
+  const dancers = D.map(([name, color, role], i) => ({ id: i + 1, name, color, role, defaultSpeed: 1.5 }));
+  const F = [
+    [0, [[8, 7], [6, 7], [10, 7], [4, 7], [12, 7], [8, 8.5]]],
+    [4, [[8, 6.5], [7, 5.5], [9, 5.5], [6, 4.5], [10, 4.5], [8, 3.5]]],
+    [8, [[8, 5], [10, 5], [6, 5], [12, 5], [4, 5], [8, 3]]],
+    [12, [[4, 3], [6, 4], [8, 5], [10, 6], [12, 7], [14, 8]]],
+    [16, [[8, 7], [6, 6], [10, 6], [5, 4], [11, 4], [8, 4.5]]],
+  ];
+  const keyframes = [];
+  F.forEach(([t, pos]) => pos.forEach(([x, y], i) => keyframes.push({ id: `demo-${t}-${i}`, entityType: 'dancer', entityId: i + 1, time: t, x, y, facing: 0, ...(t > 0 ? { ease: 'smooth' } : {}) })));
+  keyframes.push({ id: 'demo-L1', entityType: 'light', entityId: 101, time: 0, x: 8, y: 5, intensity: 85 });
+  return { songName: 'Coreo de ejemplo', duration: 24, bpm: 120, gridCols: 16, gridRows: 10, dancers, keyframes,
+    lights: [{ id: 101, type: 'spot', name: 'Cenital', color: '#fff3bf', radius: 3, rigHeight: 6 }],
+    stageElements: [{ id: 'p1', type: 'platform', name: 'Tarima central', x: 5.5, y: 0.6, w: 5, d: 1.6, z: 1.2, rot: 0 }],
+    screens: [{ id: 'sc1', side: 'back', width: 8, height: 4 }], generalNotes: '' };
+}
+
 function dataUrlToObjectUrl(dataUrl) {
   try {
     const m = /^data:([^;,]*)(;base64)?,/.exec(dataUrl || '');
@@ -590,6 +671,32 @@ export default function ChoreographyApp() {
   const [showStrip, setShowStrip] = useState(() => (typeof window !== 'undefined' ? window.innerHeight >= 1000 : true)); // en tablets arranca plegada para no achicar el escenario
   const [crossIdx, setCrossIdx] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  // ---- Movimiento fluido ----
+  const [tool, setTool] = useState('mover'); // 'mover' (arrastrar) | 'lazo' (elegir varios) | 'trazo' (dibujar el recorrido)
+  const [gridSnap, setGridSnap] = useState(true); // imán a la grilla: 0,5 m (si no, 10 cm)
+  const [transSheet, setTransSheet] = useState(null); // { mode, counts, stagger, smooth } mientras la hoja de transición está abierta
+  const [timeUnit, setTimeUnitState] = useState(() => { try { return window.localStorage.getItem('coreus-time-unit') || 'counts'; } catch (e) { return 'counts'; } });
+  const setTimeUnit = (u) => { setTimeUnitState(u); try { window.localStorage.setItem('coreus-time-unit', u); } catch (e) { /* nada */ } };
+  const [topH, setTopH] = useState(0);
+  const [topEl, setTopEl] = useState(null);
+  useEffect(() => {
+    if (!topEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setTopH(topEl.offsetHeight));
+    ro.observe(topEl); setTopH(topEl.offsetHeight);
+    return () => ro.disconnect();
+  }, [topEl]);
+  const hadSavedRef = useRef(false);
+  const [moreOpen, setMoreOpen] = useState(false); // menú MÁS de la barra de herramientas
+  const [insFacing, setInsFacing] = useState(false);
+  const [insFine, setInsFine] = useState(false);
+  const [dockH, setDockH] = useState(0);
+  const [dockEl, setDockEl] = useState(null);
+  useEffect(() => {
+    if (!dockEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setDockH(dockEl.offsetHeight));
+    ro.observe(dockEl); setDockH(dockEl.offsetHeight);
+    return () => ro.disconnect();
+  }, [dockEl]);
   // En tablet (pantalla táctil), el paso 3 arranca en modo escenario. Si el usuario prefiere la vista
   // clásica, se recuerda en este dispositivo.
   const enterStageMode = (on) => {
@@ -606,7 +713,7 @@ export default function ChoreographyApp() {
   const [mirrorAxis, setMirrorAxisMap] = useState({}); // dancerId -> 'vertical' | 'horizontal'
   const [quantizeOnRecord, setQuantizeOnRecord] = useState(false);
   const [layoutMode, setLayoutMode] = useState('desktop');
-  const { isMobile, isTablet, isDesktop, height: vpHeight } = useViewport();
+  const { isMobile, isTablet, isDesktop, width: vpWidth, height: vpHeight } = useViewport();
   const compact = isMobile || isTablet; // por debajo de esto, los paneles pasan a ser cajones
   const [mainEl, setMainEl] = useState(null);
   const [mainH, setMainH] = useState(0);
@@ -728,6 +835,7 @@ export default function ChoreographyApp() {
   //    así el trabajo nunca depende de que el navegador no se cierre.
   const hasArtifactStorage = typeof window !== 'undefined' && !!window.storage;
   const saveTimerRef = useRef(null);
+  const restoreDoneRef = useRef(false);
 
   const buildProjectData = () => ({
     version: 1,
@@ -740,6 +848,7 @@ export default function ChoreographyApp() {
 
   const loadProjectData = (data) => {
     pushHistory();
+    setFormationIds([]); setFormationMode(false); setTool('mover'); // un grupo del proyecto anterior no aplica al nuevo
     if (data.stageElements) setStageElements(data.stageElements);
     if (data.dancers) setDancers(data.dancers);
     if (data.lights) setLights(data.lights);
@@ -763,11 +872,14 @@ export default function ChoreographyApp() {
         if (result?.value) {
           const data = JSON.parse(result.value);
           loadProjectData(data);
-          setRestoredBanner(true);
+          hadSavedRef.current = true;
+          showToast('✓ Abrimos tu última coreo guardada', 'ok', null, null, 2200);
         }
       } catch (e) {
         // No había autoguardado previo, o falló la lectura — arranca en blanco, sin romper nada.
       }
+      restoreDoneRef.current = true;
+      try { if (!window.localStorage.getItem('coreus-welcome-seen')) setWelcome({ hasSaved: hadSavedRef.current }); } catch (e) { /* nada */ }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -775,6 +887,7 @@ export default function ChoreographyApp() {
   // Autoguardar (debounced) cada vez que cambia algo relevante del proyecto
   useEffect(() => {
     if (!hasArtifactStorage) return;
+    if (!restoreDoneRef.current) return; // nunca guardar el proyecto vacío antes de terminar de leer el guardado
     setSaveStatus('saving');
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(async () => {
@@ -1067,11 +1180,8 @@ export default function ChoreographyApp() {
     if (time >= kfs[kfs.length - 1].time) return { ...kfs[kfs.length - 1] };
     for (let i = 0; i < kfs.length - 1; i++) {
       if (time >= kfs[i].time && time <= kfs[i + 1].time) {
-        const span = kfs[i + 1].time - kfs[i].time || 1;
-        let t = (time - kfs[i].time) / span;
-        // "ease" vive en el keyframe de LLEGADA: si el tramo es suave, se acelera/frena en vez
-        // de moverse a velocidad constante — se ve más orgánico, menos robótico.
-        if (kfs[i + 1].ease === 'smooth') t = t * t * (3 - 2 * t);
+        // "ease" y "win" viven en el keyframe de LLEGADA (suave / ventana de movimiento).
+        const t = segProgress(kfs[i], kfs[i + 1], time);
         // "curveX/curveY" también vive en el keyframe de LLEGADA: si existe, el tramo es un
         // arco (Bézier) en vez de una línea recta — el bailarín puede rodear a alguien, entrar
         // en diagonal, etc.
@@ -1165,7 +1275,7 @@ export default function ChoreographyApp() {
       return;
     }
     if (!selected) return;
-    const p = stagePointFromClient(clientX, clientY, 0.5);
+    const p = stagePointFromClient(clientX, clientY, gridSnap ? 0.5 : 0.1);
     if (!p) return;
     const { gx, gy } = p;
     // Imán: la marca nueva cae justo en el count más cercano
@@ -1281,7 +1391,9 @@ export default function ChoreographyApp() {
           const keepIds = new Set(simplified.map((p) => p.id));
           result = base.filter((k) => !inWin(k) || keepIds.has(k.id));
         }
-        result = result.map((k) => (k._rec ? (({ _rec, ...rest }) => rest)(k) : k));
+        // lo grabado queda como marcas de paso, salvo la última (donde termina = su lugar)
+        const recLast = result.filter((k) => k._rec).reduce((m, k) => (m && m.time >= k.time ? m : k), null);
+        result = result.map((k) => (k._rec ? (({ _rec, ...rest }) => (recLast && k.id === recLast.id ? rest : { ...rest, via: true }))(k) : k));
         // Ajustar a compás lo recién grabado: los pasos caen justo en el tiempo musical
         if (quantizeOnRecord && type === 'dancer') {
           const unit = (60 / bpm) / 2;
@@ -1313,6 +1425,7 @@ export default function ChoreographyApp() {
         if (light?.type === 'flash') return;
       }
       pushHistory();
+      hintOnce('grabar', '● GRABANDO: arrastrá al bailarín por el escenario mientras suena. Tocá GRABAR de nuevo para terminar.');
       recordSessionRef.current = { type: selected.type, id: selected.id, startTime: currentTime };
       if (audioRef.current && audioUrl) audioRef.current.play().catch(() => {}); // dentro del toque (iOS)
       setRecording(true);
@@ -1321,6 +1434,7 @@ export default function ChoreographyApp() {
   };
 
   const addDancer = () => {
+    if (tourIdxRef.current !== null) setTimeout(() => tourEvent('dancer'), 0);
     pushHistory();
     const id = Date.now();
     const idx = dancers.length;
@@ -1378,6 +1492,7 @@ export default function ChoreographyApp() {
 
   const addStageElement = (type) => {
     pushHistory();
+    setTimeout(() => tourEvent('platform'), 0);
     const id = `e${Date.now()}`;
     const el = type === 'ramp'
       ? { id, type: 'ramp', name: 'Rampa', x: 6, y: 3, w: 2, d: 2, z: 1, dir: 'S', rot: 0 }
@@ -1696,8 +1811,11 @@ export default function ChoreographyApp() {
   const snapToBeat = (t) => Math.max(0, Math.min(duration, Math.round(t / beatSec) * beatSec));
   const tracks = useMemo(() => dancerTracks(dancers, keyframes), [dancers, keyframes]);
   const formations = useMemo(() => deriveFormations(dancers, keyframes, bpm), [dancers, keyframes, bpm]);
-  const crossings = useMemo(() => (step === 3 && dancers.length > 1 ? detectCrossings(dancers, keyframes, duration) : []), [dancers, keyframes, duration, step]);
-  const balance = useMemo(() => (showBalance ? castBalance(dancers, keyframes, duration, gridCols, gridRows) : null), [showBalance, dancers, keyframes, duration, gridCols, gridRows]);
+  // Los cálculos pesados (cruces, balance) esperan a que dejes de mover: así el arrastre no se traba en la tablet
+  const [kfDeferred, setKfDeferred] = useState(keyframes);
+  useEffect(() => { const id = setTimeout(() => setKfDeferred(keyframes), 350); return () => clearTimeout(id); }, [keyframes]);
+  const crossings = useMemo(() => (step === 3 && dancers.length > 1 ? detectCrossings(dancers, kfDeferred, duration) : []), [dancers, kfDeferred, duration, step]);
+  const balance = useMemo(() => (showBalance ? castBalance(dancers, kfDeferred, duration, gridCols, gridRows) : null), [showBalance, dancers, kfDeferred, duration, gridCols, gridRows]);
   const facings = {};
   dancers.forEach((d) => { const f = facingAt(tracks[d.id], currentTime); if (f !== null) facings[d.id] = f; });
   const nextGhosts = (step === 3 && showNextGhost && !playing && !recording && viewMode === 'cenital' && !presetSheet) ? dancers.map((d) => {
@@ -1711,14 +1829,44 @@ export default function ChoreographyApp() {
     presetSheet.kind,
     renderedDancers.map((d) => ({ id: d.id, role: d.role, x: d.pos?.x, y: d.pos?.y })),
     { cx: presetSheet.cx ?? gridCols / 2, cy: presetSheet.cy ?? gridRows / 2, spread: presetSheet.spread, rotationDeg: presetSheet.rot, openDeg: presetSheet.open },
-    gridCols, gridRows) : null;
-  const previewSlots = presetTargets ? renderedDancers.map((d) => presetTargets[d.id] ? { id: d.id, color: d.color, role: d.role, name: d.name, x: presetTargets[d.id].x, y: presetTargets[d.id].y, fromX: d.pos?.x, fromY: d.pos?.y } : null).filter(Boolean) : [];
-  const openPresets = () => { setPresetSheet((p) => p || { kind: 'v', spread: 1.2, rot: 0, open: 70, cx: gridCols / 2, cy: gridRows / 2 }); setOpenDrawer(null); setShowBalance(false); };
+    gridCols, gridRows, { mode: presetSheet.mode || 'auto', pin: presetSheet.pin !== false, manual: presetSheet.manual || {} }) : null;
+  const previewSlots = presetTargets ? renderedDancers.map((d) => presetTargets[d.id] ? { id: d.id, slot: presetTargets[d.id].i, color: d.color, role: d.role, name: d.name, x: presetTargets[d.id].x, y: presetTargets[d.id].y, fromX: d.pos?.x, fromY: d.pos?.y } : null).filter(Boolean) : [];
+  // Cuánto camina cada uno para llegar a la figura (para comparar automático y manual)
+  const presetStats = previewSlots.length ? (() => {
+    const ds = previewSlots.map((g) => ({ name: g.name, d: typeof g.fromX === 'number' ? Math.hypot(g.x - g.fromX, g.y - g.fromY) : 0 }));
+    const far = ds.reduce((m, x) => (x.d > m.d ? x : m), ds[0]);
+    return { total: ds.reduce((a, x) => a + x.d, 0), far };
+  })() : null;
+  // Manual: lugar → bailarín. Si ese bailarín ya tenía otro lugar, intercambian.
+  const presetMapping = () => { const m = {}; if (presetTargets) Object.entries(presetTargets).forEach(([id, sl]) => { m[sl.i] = Number(id); }); return m; };
+  const setPresetMode = (mode) => setPresetSheet((ps) => (ps ? { ...ps, mode, manual: mode === 'manual' ? presetMapping() : ps.manual, sel: null } : ps));
+  const presetAssign = (slotIdx, dancerId) => {
+    const cur = presetMapping();
+    const fromSlot = Object.keys(cur).map(Number).find((k) => cur[k] === dancerId);
+    const prevOwner = cur[slotIdx];
+    cur[slotIdx] = dancerId;
+    if (fromSlot !== undefined && fromSlot !== slotIdx) { if (prevOwner !== undefined) cur[fromSlot] = prevOwner; else delete cur[fromSlot]; }
+    setPresetSheet((ps) => (ps ? { ...ps, mode: 'manual', manual: cur, sel: null, selDancer: null } : ps));
+  };
+  // Tocar lugar y después bailarín, o bailarín y después lugar: las dos formas funcionan
+  const onPresetSlot = (slotIdx) => {
+    if (!presetSheet) return;
+    if (presetSheet.selDancer != null) { presetAssign(slotIdx, presetSheet.selDancer); return; }
+    setPresetSheet((ps) => (ps ? { ...ps, mode: 'manual', manual: ps.mode === 'manual' ? ps.manual : presetMapping(), sel: ps.sel === slotIdx ? null : slotIdx, selDancer: null } : ps));
+  };
+  const onPresetDancer = (id) => {
+    if (!presetSheet) return;
+    if (presetSheet.sel != null) { presetAssign(presetSheet.sel, id); return; }
+    setPresetSheet((ps) => (ps ? { ...ps, selDancer: ps.selDancer === id ? null : id, sel: null } : ps));
+    showToast(`Ahora tocá el lugar de la figura donde va ${dancers.find((d) => d.id === id)?.name || ''}`, 'info', null, null, 2400);
+  };
+  const openPresets = () => { tourEvent('preset-open'); hintOnce('formas', '✦ FORMAS: elegí la figura y tocá el escenario para centrarla. En AUTOMÁTICO la app elige quién va a cada lugar; en MANUAL lo elegís vos.'); setPresetSheet((p) => p || { kind: 'v', spread: 1.2, rot: 0, open: 70, cx: gridCols / 2, cy: gridRows / 2, mode: 'auto', pin: true, manual: {}, sel: null }); setOpenDrawer(null); setShowBalance(false); };
   const applyPreset = () => {
     if (!presetTargets) return;
     pushHistory();
     Object.entries(presetTargets).forEach(([id, p]) => setKeyframe('dancer', Number(id), p.x, p.y));
     setPresetSheet(null);
+    tourEvent('preset');
   };
   const setFacingNow = (dancerId, deg) => {
     const pos = interp('dancer', dancerId, currentTime);
@@ -1726,10 +1874,550 @@ export default function ChoreographyApp() {
     pushHistory();
     setKeyframe('dancer', dancerId, pos.x, pos.y, { facing: deg === null ? undefined : deg });
   };
+  // =====================================================================================
+  // MOVIMIENTO FLUIDO: arrastre directo, lazo, trazo, formaciones, transiciones y precisión
+  // =====================================================================================
+  const clampX = (v) => Math.max(0, Math.min(gridCols, v));
+  const clampY = (v) => Math.max(0, Math.min(gridRows, v));
+  const snapStepM = gridSnap ? 0.5 : 0.1;
+  const snapM = (v) => Math.round(v / snapStepM) * snapStepM;
+  const groupActive = formationMode && formationIds.some((id) => dancers.some((d) => d.id === id));
+  const dancerLabel = (id) => dancers.find((d) => d.id === id)?.name || '?';
+  const posAt = (id, t) => { const p = interpSorted(tracks[id], t); return p ? { x: p.x, y: p.y } : null; };
+
+  // Escribe posiciones de bailarines. Paso 2: en t=0. Paso 3: en el momento actual. Respeta las parejas espejo.
+  const writeDancerPositions = (updates, timeOverride) => {
+    const t = typeof timeOverride === 'number' ? timeOverride : (step === 2 ? 0 : currentTimeRef.current);
+    const r2 = (v) => Math.round(v * 100) / 100;
+    const all = updates.map((u) => ({ id: u.id, x: r2(clampX(u.x)), y: r2(clampY(u.y)) }));
+    updates.forEach((u) => {
+      const partner = mirrorPair[u.id];
+      if (partner && !updates.some((v) => v.id === partner)) {
+        const m = mirrorPoint(u.x, u.y, mirrorAxis[u.id] || 'vertical', gridCols, gridRows);
+        all.push({ id: partner, x: r2(clampX(m.x)), y: r2(clampY(m.y)) });
+      }
+    });
+    setKeyframes((prev) => {
+      let next = prev;
+      all.forEach(({ id, x, y }) => {
+        const idx = next.findIndex((k) => k.entityType === 'dancer' && k.entityId === id && Math.abs(k.time - t) < 0.04);
+        if (idx >= 0) { next = next.slice(); next[idx] = { ...next[idx], x, y }; }
+        else next = [...next, { id: `kf${Date.now()}-${Math.random()}-${id}`, entityType: 'dancer', entityId: id, time: t, x, y }];
+      });
+      return next;
+    });
+  };
+
+  // --- Arrastre directo de un bailarín (o del grupo elegido) ---
+  const dragRef = useRef(null);
+  const dragRafRef = useRef(0);
+  const stopForEdit = () => {
+    if (!playing) return;
+    setPlaying(false);
+    if (audioRef.current) { try { audioRef.current.pause(); } catch (e) { /* nada */ } }
+  };
+  const onDancerTap = (id) => {
+    stopForEdit(); // editar con la música corriendo dejaría marcas en momentos distintos
+    if (tool === 'lazo') {
+      const has = formationIds.includes(id);
+      const ids = has ? formationIds.filter((x) => x !== id) : [...formationIds, id];
+      setFormationIds(ids); setFormationMode(ids.length > 0);
+      if (!has) setSelected({ type: 'dancer', id });
+      return;
+    }
+    // Tocar a alguien fuera del grupo suelta el grupo
+    if (groupActive && !formationIds.includes(id)) { setFormationIds([]); setFormationMode(false); }
+    setSelected({ type: 'dancer', id });
+  };
+  const onDancerDragStart = (id, gx, gy) => {
+    if (step === 3 && magnet) { const ts = snapToBeat(currentTimeRef.current); currentTimeRef.current = ts; setCurrentTime(ts); }
+    const t = step === 2 ? 0 : currentTimeRef.current;
+    const live = formationIds.filter((g) => dancers.some((d) => d.id === g));
+    const ids = (groupActive && live.includes(id) && live.length > 1) ? live : [id];
+    const origin = {};
+    ids.forEach((i) => { origin[i] = posAt(i, t) || { x: gx, y: gy }; });
+    dragRef.current = { id, ids, start: { gx, gy }, origin, moved: false, last: null };
+  };
+  const onDancerDragMove = (gx, gy) => {
+    const d = dragRef.current;
+    if (!d) return;
+    if (!d.moved) { d.moved = true; pushHistory(); }
+    d.last = { gx, gy };
+    if (dragRafRef.current) return;
+    dragRafRef.current = requestAnimationFrame(() => {
+      dragRafRef.current = 0;
+      const g = dragRef.current;
+      if (!g || !g.last) return;
+      const lead = g.origin[g.id];
+      const nx = clampX(snapM(lead.x + g.last.gx - g.start.gx)), ny = clampY(snapM(lead.y + g.last.gy - g.start.gy));
+      const dx = nx - lead.x, dy = ny - lead.y;
+      writeDancerPositions(g.ids.map((i) => ({ id: i, x: g.origin[i].x + dx, y: g.origin[i].y + dy })));
+    });
+  };
+  const onDancerDragEnd = () => {
+    const d = dragRef.current;
+    if (d && d.moved) tourEvent('drag');
+    if (d && d.moved && d.last) {
+      // aplicar la última posición sin esperar al próximo cuadro
+      if (dragRafRef.current) { cancelAnimationFrame(dragRafRef.current); dragRafRef.current = 0; }
+      const lead = d.origin[d.id];
+      const nx = clampX(snapM(lead.x + d.last.gx - d.start.gx)), ny = clampY(snapM(lead.y + d.last.gy - d.start.gy));
+      writeDancerPositions(d.ids.map((i) => ({ id: i, x: d.origin[i].x + nx - lead.x, y: d.origin[i].y + ny - lead.y })));
+    }
+    dragRef.current = null;
+  };
+
+  // --- Lazo: rodear con el dedo a varios bailarines para moverlos juntos ---
+  const pointInPoly = (x, y, poly) => {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i].gx, yi = poly[i].gy, xj = poly[j].gx, yj = poly[j].gy;
+      if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi || 1e-9) + xi)) inside = !inside;
+    }
+    return inside;
+  };
+  const onLasso = (pts) => {
+    stopForEdit();
+    if (!pts || pts.length < 3) {
+      if (groupActive) { setFormationIds([]); setFormationMode(false); showToast('Grupo suelto', 'info', null, null, 1600); }
+      return;
+    }
+    const t = step === 2 ? 0 : currentTimeRef.current;
+    const ids = dancers.filter((d) => { const p = posAt(d.id, t); return p && pointInPoly(p.x, p.y, pts); }).map((d) => d.id);
+    setFormationIds(ids); setFormationMode(ids.length > 0);
+    if (ids.length) {
+      setSelected({ type: 'dancer', id: ids[0] });
+      setTool('mover');
+      tourEvent('lasso');
+      showToast(`${ids.length} ${ids.length === 1 ? 'bailarín elegido' : 'bailarines elegidos'}: arrastrá a cualquiera y se mueven juntos`, 'ok', null, null, 3200);
+    } else showToast('El lazo no rodeó a nadie. Dibujá un círculo alrededor de los bailarines.', 'warn');
+  };
+  const selectAllDancers = () => {
+    const ids = dancers.map((d) => d.id);
+    setFormationIds(ids); setFormationMode(ids.length > 0);
+    if (ids.length) setSelected({ type: 'dancer', id: ids[0] });
+    showToast('Todo el elenco elegido: arrastrá a cualquiera y se mueven todos', 'ok', null, null, 2600);
+  };
+  const clearGroup = () => { setFormationIds([]); setFormationMode(false); };
+
+  // --- Trazo: dibujar el recorrido con el dedo hasta su próxima marca ---
+  const onPathDrawn = (id, rawPts) => {
+    if (step !== 3) return;
+    let t0 = currentTimeRef.current;
+    if (magnet) t0 = snapToBeat(t0);
+    const tr = tracks[id] || [];
+    const nextK = tr.find((k) => k.time > t0 + 0.05);
+    const t1 = nextK ? nextK.time : Math.min(duration, t0 + 8 * beatSec);
+    if (t1 <= t0 + 0.05) { showToast('No queda tiempo después de este momento para el recorrido.', 'warn'); return; }
+    const start = posAt(id, t0) || { x: rawPts[0].gx, y: rawPts[0].gy };
+    const pts = [start, ...rawPts.slice(1).map((p) => ({ x: clampX(p.gx), y: clampY(p.gy) }))];
+    let path = simplifyPath(pts, 0.18);
+    if (path.length < 2) path = [start, pts[pts.length - 1]];
+    const cum = [0];
+    for (let i = 1; i < path.length; i++) cum.push(cum[i - 1] + Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y));
+    const L = cum[cum.length - 1];
+    if (L < 0.25) return;
+    const end = path[path.length - 1];
+    path[path.length - 1] = { x: clampX(snapM(end.x)), y: clampY(snapM(end.y)) };
+    pushHistory();
+    setKeyframes((prev) => {
+      const mine = (k) => k.entityType === 'dancer' && k.entityId === id;
+      const keepFacing = nextK && typeof nextK.facing === 'number' ? { facing: nextK.facing } : {};
+      let base = prev.filter((k) => !(mine(k) && k.time > t0 + 0.02 && k.time <= t1 + 0.02));
+      if (!base.some((k) => mine(k) && Math.abs(k.time - t0) < 0.04)) base = [...base, { id: `kf${Date.now()}-p0-${id}`, entityType: 'dancer', entityId: id, time: t0, x: start.x, y: start.y }];
+      const added = path.slice(1).map((p, i) => {
+        const last = i === path.length - 2;
+        const time = last ? t1 : t0 + ((t1 - t0) * cum[i + 1]) / L;
+        return { id: `kf${Date.now()}-p${i + 1}-${id}-${Math.random()}`, entityType: 'dancer', entityId: id, time, x: p.x, y: p.y, ...(last ? keepFacing : { via: true }) };
+      });
+      return [...base, ...added];
+    });
+    const counts = Math.round((t1 - t0) / beatSec);
+    tourEvent('trazo');
+    showToast(`〰 Recorrido de ${dancerLabel(id)}: ${counts} counts (${fmt(t0)} → ${fmt(t1)})`, 'ok', 'DESHACER', () => undoRef.current && undoRef.current(), 4000);
+  };
+
+  // --- Formaciones ---
+  const activeFormation = formations.find((f) => Math.abs(f.time - currentTime) < 0.06) || null;
+  const jumpTo = (t) => { setPlaying(false); if (audioRef.current) { try { audioRef.current.pause(); } catch (e) { /* nada */ } } currentTimeRef.current = t; setCurrentTime(t); };
+  const addFormation = () => {
+    if (step !== 3 || dancers.length === 0) return;
+    const cur = currentTimeRef.current;
+    let t;
+    if (activeFormation) {
+      // parado sobre una formación: la nueva va 8 counts después (o a mitad de camino si la siguiente está cerca)
+      const base = activeFormation.time;
+      const nextF = formations.find((f) => f.time > base + 0.05);
+      t = base + 8 * beatSec;
+      if (nextF && t >= nextF.time - beatSec * 0.5) {
+        const gapBeats = Math.round((nextF.time - base) / beatSec);
+        if (gapBeats < 2) { showToast('No hay lugar entre esta formación y la siguiente. Mové la siguiente más tarde o probá en otro momento.', 'warn', null, null, 4500); return; }
+        t = base + Math.floor(gapBeats / 2) * beatSec;
+      }
+    } else {
+      t = snapToBeat(cur); // entre formaciones: la nueva va en este count
+    }
+    if (t > duration + 1e-6) { showToast(`La pieza termina en ${fmt(duration)}. Alargá la duración o cargá la canción para sumar más formaciones.`, 'warn', null, null, 4500); return; }
+    pushHistory();
+    setKeyframes((prev) => {
+      const tr = dancerTracks(dancers, prev);
+      let next = prev.slice();
+      dancers.forEach((d) => {
+        const list = tr[d.id];
+        const p = interpSorted(list, t);
+        if (!p) return;
+        // la marca siguiente pierde su "ventana" (canon/ola): el tramo cambió de largo
+        const after = list.find((k) => k.time > t + 0.04);
+        if (after && after.win) next = next.map((k) => (k.id === after.id ? (({ win, ...rest }) => rest)(k) : k));
+        const exists = next.some((k) => k.entityType === 'dancer' && k.entityId === d.id && Math.abs(k.time - t) < 0.04);
+        if (!exists) next.push({ id: `kf${Date.now()}-F-${d.id}-${Math.random()}`, entityType: 'dancer', entityId: d.id, time: t, x: p.x, y: p.y });
+      });
+      return next;
+    });
+    jumpTo(t);
+    tourEvent('formation');
+    showToast(`＋ Formación nueva en ${countLabel(t)}. Arrastrá a los que cambian de lugar.`, 'ok', 'DESHACER', () => undoRef.current && undoRef.current(), 4200);
+  };
+  const deleteFormation = (f) => {
+    if (!f) return;
+    if (f.time < 0.05) { showToast('La formación inicial no se borra: es la posición de arranque (paso 2).', 'warn'); return; }
+    pushHistory();
+    setKeyframes((prev) => {
+      const kept = prev.filter((k) => !(k.entityType === 'dancer' && k.time >= f.time - 0.001 && k.time <= f.time + 0.3));
+      // la marca siguiente de cada bailarín ahora sale de antes: su ventana (canon/ola) ya no corresponde
+      const tr = dancerTracks(dancers, kept);
+      const strip = new Set();
+      Object.values(tr).forEach((list) => { const nk = list.find((k) => k.time > f.time + 0.3); if (nk && nk.win) strip.add(nk.id); });
+      return strip.size ? kept.map((k) => (strip.has(k.id) ? (({ win, ...rest }) => rest)(k) : k)) : kept;
+    });
+    setTransSheet(null);
+    showToast(`✕ Formación ${f.index} borrada`, 'ok', 'DESHACER', () => undoRef.current && undoRef.current(), 4000);
+  };
+  const shiftFormation = (f, deltaBeats) => {
+    if (!f || f.time < 0.05) return;
+    const i = formations.findIndex((x) => x.index === f.index);
+    const prevT = i > 0 ? formations[i - 1].time : 0;
+    const nextT = i < formations.length - 1 ? formations[i + 1].time : duration;
+    const nt = f.time + deltaBeats * beatSec;
+    if (nt <= prevT + beatSec * 0.5 || nt >= nextT - beatSec * 0.5 || nt > duration) { showToast('No se puede mover más: chocaría con la formación de al lado.', 'warn', null, null, 2400); return; }
+    pushHistory();
+    const delta = nt - f.time;
+    setKeyframes((prev) => prev.map((k) => (k.entityType === 'dancer' && k.time >= f.time - 0.001 && k.time <= f.time + 0.3 ? { ...k, time: k.time + delta } : k)));
+    jumpTo(nt);
+  };
+
+  // --- Transiciones: juntos / canon / ola, "llegan en N counts", suave, evitar choques ---
+  const transitionInfo = (() => {
+    if (!activeFormation) return null;
+    const i = formations.findIndex((x) => x.index === activeFormation.index);
+    if (i <= 0) return null;
+    const prevF = formations[i - 1];
+    const tA = prevF.time, tB = activeFormation.time;
+    const totalBeats = Math.max(1, Math.round((tB - tA) / beatSec));
+    const crossIn = crossings.filter((c) => c.time > tA - 0.01 && c.time < tB + 0.01);
+    return { prevF, f: activeFormation, tA, tB, totalBeats, crossIn };
+  })();
+  const openTransition = () => {
+    if (!transitionInfo) { showToast('Tocá un cuadro de formación (desde la 2ª) para ajustar cómo llegan a ella.', 'warn'); return; }
+    const { tA, tB, totalBeats } = transitionInfo;
+    // leer lo que ya tiene aplicado el primero que se mueve
+    let counts = totalBeats, smooth = false, mode = 'juntos';
+    const arrivals = dancers.map((d) => (tracks[d.id] || []).find((k) => Math.abs(k.time - tB) < 0.3)).filter(Boolean);
+    if (arrivals.length) {
+      smooth = arrivals.every((k) => k.ease === 'smooth');
+      const w = arrivals.find((k) => Array.isArray(k.win));
+      if (w) { counts = Math.max(1, Math.round(((w.win[1] - w.win[0]) * (tB - tA)) / beatSec)); const starts = new Set(arrivals.map((k) => (k.win ? k.win[0].toFixed(3) : '0'))); if (starts.size > 1) mode = 'canon'; }
+    }
+    setTransSheet({ mode, counts: Math.min(counts, totalBeats), stagger: 1, smooth });
+    tourEvent('transition-open');
+    setPresetSheet(null); setShowBalance(false); setOpenDrawer(null);
+  };
+  const buildTransition = (kfs, info, sheet) => {
+    const { tA, tB, totalBeats } = info;
+    const span = tB - tA;
+    const tr = dancerTracks(dancers, kfs);
+    const parts = [];
+    dancers.forEach((d) => {
+      const list = tr[d.id];
+      const arr = list.find((k) => Math.abs(k.time - tB) < 0.3);
+      const idx = arr ? list.indexOf(arr) : -1;
+      const prevK = idx > 0 ? list[idx - 1] : null;
+      if (!arr || !prevK || Math.abs(prevK.time - tA) > 0.3) return; // tiene marcas intermedias (trazo): se respeta
+      const moving = Math.hypot(arr.x - prevK.x, arr.y - prevK.y) > 0.05;
+      parts.push({ d, arr, prevK, moving });
+    });
+    const movers = parts.filter((p) => p.moving);
+    if (sheet.mode === 'ola') movers.sort((a, b) => a.prevK.x - b.prevK.x);
+    const n = movers.length;
+    const moveDur = Math.min(span, Math.max(1, Math.min(sheet.counts, totalBeats)) * beatSec);
+    let stag = sheet.mode === 'juntos' || n < 2 ? 0 : sheet.stagger * beatSec;
+    if (n > 1 && moveDur + (n - 1) * stag > span) stag = Math.max(0, (span - moveDur) / (n - 1));
+    const patch = new Map();
+    movers.forEach((p, i) => {
+      const startT = tB - moveDur - (n - 1 - i) * stag;
+      const s0 = Math.max(0, (startT - tA) / span), s1 = Math.min(1, (startT + moveDur - tA) / span);
+      const win = (s0 < 0.001 && s1 > 0.999) ? undefined : [Number(s0.toFixed(4)), Number(s1.toFixed(4))];
+      patch.set(p.arr.id, { win, ease: sheet.smooth ? 'smooth' : undefined });
+    });
+    parts.filter((p) => !p.moving).forEach((p) => patch.set(p.arr.id, { win: undefined, ease: p.arr.ease }));
+    const out = kfs.map((k) => {
+      if (!patch.has(k.id)) return k;
+      const { win, ease } = patch.get(k.id);
+      const c = { ...k };
+      if (win) c.win = win; else delete c.win;
+      if (ease) c.ease = ease; else delete c.ease;
+      return c;
+    });
+    return { kfs: out, skipped: parts.length < dancers.length ? dancers.length - parts.length : 0, movers: n };
+  };
+  const applyTransition = () => {
+    if (!transitionInfo || !transSheet) return;
+    pushHistory();
+    const res = buildTransition(keyframes, transitionInfo, transSheet);
+    setKeyframes(res.kfs);
+    tourEvent('transition');
+    const label = transSheet.mode === 'juntos' ? 'todos juntos' : transSheet.mode === 'canon' ? 'en canon' : 'en ola';
+    showToast(`⇄ Transición a F${transitionInfo.f.index}: ${label}, llegan en ${Math.min(transSheet.counts, transitionInfo.totalBeats)} counts${res.skipped ? ` · ${res.skipped} con recorrido propio no se tocaron` : ''}`, 'ok', 'DESHACER', () => undoRef.current && undoRef.current(), 4200);
+  };
+  const avoidCollisions = () => {
+    if (!transitionInfo) return;
+    const { tA, tB } = transitionInfo;
+    const countIn = (kf) => detectCrossings(dancers, kf, tB + 0.01, 0.6, 0.1, Math.max(0, tA - 0.01));
+    const arrivalOf = (kf, who) => {
+      const list = dancerTracks(dancers, kf)[who];
+      const arr = list.find((k) => Math.abs(k.time - tB) < 0.3);
+      const idx = arr ? list.indexOf(arr) : -1;
+      const prevK = idx > 0 ? list[idx - 1] : null;
+      return arr && prevK && Math.abs(prevK.time - tA) <= 0.3 ? { arr, prevK } : null;
+    };
+    let work = keyframes;
+    let cs = countIn(work);
+    const start = cs.length;
+    const touched = new Set();
+    // Búsqueda golosa: por cada choque, probar curvar a uno u otro hacia cada lado y quedarse con lo que más choques saca
+    for (let iter = 0; iter < 8 && cs.length; iter++) {
+      let best = null;
+      for (const c of cs.slice(0, 3)) {
+        for (const who of [c.a, c.b]) {
+          const seg = arrivalOf(work, who);
+          if (!seg) continue;
+          const { arr, prevK } = seg;
+          const vx = arr.x - prevK.x, vy = arr.y - prevK.y, len = Math.hypot(vx, vy);
+          if (len < 0.3) continue;
+          const nx = -vy / len, ny = vx / len, mx = (arr.x + prevK.x) / 2, my = (arr.y + prevK.y) / 2;
+          for (const side of [1, -1]) for (const off of [1.4, 2.4, 3.4]) {
+            const cand = work.map((k) => (k.id === arr.id ? { ...k, curveX: clampX(mx + nx * side * off), curveY: clampY(my + ny * side * off) } : k));
+            const n = countIn(cand).length;
+            if (!best || n < best.n) best = { n, cand, id: arr.id };
+          }
+        }
+      }
+      if (!best || best.n >= cs.length) break;
+      work = best.cand; touched.add(best.id); cs = countIn(work);
+    }
+    if (!touched.size) { showToast('No encontré cómo desviarlos: probá CANON u OLA para que no salgan a la vez.', 'warn', null, null, 4000); return; }
+    pushHistory();
+    setKeyframes(work);
+    const left = cs.length;
+    showToast(left ? `↝ Desvié ${touched.size} ${touched.size === 1 ? 'recorrido' : 'recorridos'}: de ${start} choques quedan ${left}. Probá también CANON u OLA.` : `↝ Listo: desvié ${touched.size} ${touched.size === 1 ? 'recorrido' : 'recorridos'} y no quedan choques`, left ? 'warn' : 'ok', 'DESHACER', () => undoRef.current && undoRef.current(), 4500);
+  };
+  const playFrom = (t) => {
+    const a = audioRef.current;
+    currentTimeRef.current = t; setCurrentTime(t);
+    if (a && audioUrl) { try { a.currentTime = t; } catch (e) { /* nada */ } a.play().catch(() => {}); }
+    setPlaying(true);
+  };
+
+  // --- Precisión: flechitas, alinear, repartir, espejar ---
+  const targetIds = () => {
+    if (groupActive) return formationIds.filter((g) => dancers.some((d) => d.id === g));
+    if (selected?.type === 'dancer') return [selected.id];
+    return [];
+  };
+  const nudge = (dx, dy) => {
+    const ids = targetIds();
+    if (!ids.length) { showToast('Elegí un bailarín primero', 'warn'); return; }
+    const t = step === 2 ? 0 : currentTimeRef.current;
+    pushHistory();
+    writeDancerPositions(ids.map((id) => { const p = posAt(id, t) || { x: 0, y: 0 }; return { id, x: Math.round((p.x + dx) * 100) / 100, y: Math.round((p.y + dy) * 100) / 100 }; }));
+  };
+  const arrangeGroup = (kind) => {
+    const ids = targetIds();
+    const t = step === 2 ? 0 : currentTimeRef.current;
+    if (kind !== 'espejar' && ids.length < 2) { showToast('Elegí dos o más con ⬚ LAZO (o TODOS) para alinear o repartir', 'warn', null, null, 3500); return; }
+    if (!ids.length) { showToast('Elegí un bailarín primero', 'warn'); return; }
+    const ps = ids.map((id) => ({ id, ...(posAt(id, t) || { x: 0, y: 0 }) }));
+    let ups;
+    if (kind === 'alinH') { const y = snapM(ps.reduce((s, p) => s + p.y, 0) / ps.length); ups = ps.map((p) => ({ id: p.id, x: p.x, y })); }
+    else if (kind === 'alinV') { const x = snapM(ps.reduce((s, p) => s + p.x, 0) / ps.length); ups = ps.map((p) => ({ id: p.id, x, y: p.y })); }
+    else if (kind === 'repH' || kind === 'repV') {
+      const key = kind === 'repH' ? 'x' : 'y';
+      const sorted = ps.slice().sort((a, b) => a[key] - b[key]);
+      const lo = sorted[0][key], hi = sorted[sorted.length - 1][key];
+      const span = hi - lo < 0.5 ? (sorted.length - 1) * 1.2 : hi - lo;
+      const start = hi - lo < 0.5 ? lo - span / 2 : lo;
+      ups = sorted.map((p, i) => ({ id: p.id, x: p.x, y: p.y, [key]: Math.round((start + (span * i) / (sorted.length - 1)) * 100) / 100 }));
+    } else { ups = ps.map((p) => ({ id: p.id, x: gridCols - p.x, y: p.y })); }
+    pushHistory();
+    writeDancerPositions(ups);
+    tourEvent('arrange');
+    const names = { alinH: 'Alineados en fila', alinV: 'Alineados en columna', repH: 'Repartidos a lo ancho', repV: 'Repartidos a lo hondo', espejar: 'Espejados (izquierda ↔ derecha)' };
+    showToast(`${names[kind]} en ${step === 2 ? 'el arranque' : fmt(t)}`, 'ok', 'DESHACER', () => undoRef.current && undoRef.current(), 3000);
+  };
+  // ===================== Tutorial: recorrido inicial + guías por tema =====================
+  const MAS = (lbl) => `.stage-more .rail-btn[aria-label='${lbl}']`;
+  const RAIL = (lbl) => `.stage-rail .rail-btn[aria-label='${lbl}']`;
+  const toFormation = (n) => () => { const f = formations[n]; if (f) jumpTo(f.time); };
+  const openIns = (extra) => () => { setInspectorOpen(true); if (extra) extra(); };
+  const ensureSel = () => { if (selected?.type !== 'dancer' && dancers[0]) setSelected({ type: 'dancer', id: dancers[0].id }); };
+  const GUIDES = [
+    { id: 'inicio', icon: '▶', name: 'Recorrido inicial', desc: 'Lo básico para armar tu primera coreo (2 min)', steps: [
+      { app: 1, target: '.stepper', title: 'Tres pasos', text: 'La coreo se arma en 3 pasos: escenario, bailarines y movimientos. Arriba siempre ves en cuál estás.' },
+      { app: 1, drawer: 'left', target: '.stage-size', title: 'Medidas del escenario', text: 'Poné el ancho y el fondo reales, en metros. Cada cuadro de la grilla es 1 metro.' },
+      { app: 2, drawer: 'left', target: '.add-dancer', title: 'Sumá a tu elenco', text: 'Tocá + BAILARÍN por cada persona. Después le podés cambiar el nombre y el color.', wait: 'dancer' },
+      { app: 2, target: '.coreus-stage', title: 'Dónde arrancan', text: 'Arrastrá a un bailarín con el dedo hasta su lugar de arranque.', wait: 'drag' },
+      { app: 3, target: '.stage-song', title: 'La canción', text: 'Acá subís la canción (MP3 o M4A). La app detecta el tempo y arma los counts sola.' },
+      { app: 3, target: '.count-bar', title: 'Los counts', text: 'Cada casillero es un tiempo, en frases de 8. Tocá uno para ir a ese momento.', wait: 'count' },
+      { app: 3, target: '.stage-formations', title: 'Formaciones', text: 'Cada cuadro es una formación. La coreo es una secuencia de cuadros y la app arma los traslados entre uno y otro.' },
+      { app: 3, target: '.stage-formations .add-formation', title: 'Nueva formación', text: 'Tocá ＋ FORMACIÓN: copia la formación actual 8 counts después.', wait: 'formation' },
+      { app: 3, target: '.coreus-stage', title: 'Mové a quien cambia', text: 'Arrastrá a los que cambian de lugar en esta formación. Los demás se quedan donde estaban.', wait: 'drag' },
+      { app: 3, target: '.stage-play', title: 'Miralo', text: 'Dale play: vas a ver cómo pasan de una formación a la otra.', wait: 'play' },
+      { app: 3, target: RAIL('DESHACER'), title: 'Sin miedo', text: 'Si algo sale mal, DESHACER. Todo se guarda solo, no hace falta apretar nada.' },
+      { app: 3, target: RAIL('MÁS'), title: 'Hay más', text: 'En MÁS → 🎓 TUTORIAL tenés guías cortas de cada herramienta: lazo, trazo, transiciones, luces y más.' },
+    ] },
+    { id: 'escenario', icon: '▭', name: 'El escenario', desc: 'Medidas, tarimas, rampas, pantallas y vistas', steps: [
+      { app: 1, drawer: 'left', target: '.stage-size', title: 'Medidas', text: 'Ancho (de lado a lado) y fondo (del público a la pared del fondo), en metros reales.' },
+      { app: 1, drawer: 'left', target: '.add-platform', title: 'Tarimas, rampas y escaleras', text: 'Sumá lo que haya sobre el escenario. Probá con + PLATAFORMA.', wait: 'platform' },
+      { app: 1, target: '.coreus-stage', title: 'Moverlas y medirlas', text: 'Arrastrá la tarima para moverla y tirá de las manijas de los bordes para cambiar el tamaño. La altura se pone en su ficha del panel.' },
+      { app: 1, drawer: 'left', target: '.add-screen', title: 'Pantallas', text: 'Si hay pantalla o telón de fondo, sumala acá y elegí de qué lado está.' },
+      { app: 1, target: '.view-toggle', title: 'Vistas', text: 'DESDE EL PÚBLICO muestra cómo se ve desde la platea y VISTA LIBRE lo gira en 3D.' },
+    ] },
+    { id: 'elenco', icon: '◆', name: 'El elenco', desc: 'Bailarines, nombre, color, principal y arranque', steps: [
+      { app: 2, drawer: 'left', target: '.add-dancer', title: 'Sumar bailarines', text: 'Uno por persona.', wait: 'dancer' },
+      { app: 2, drawer: 'left', target: '.dancer-row', title: 'Su ficha', text: 'Tocá el nombre para cambiarlo, elegí el color y marcá con ★ quién es principal (se dibuja con un rombo).' },
+      { app: 2, drawer: 'left', target: '.dancer-row', title: 'Velocidad', text: 'La velocidad promedio (m/s) se usa cuando le pedís a la app que calcule los tiempos de un recorrido según qué tan rápido se mueve.' },
+      { app: 2, target: '.coreus-stage', title: 'Lugar de arranque', text: 'Arrastrá a cada uno a donde empieza. Esa es la Formación 1.', wait: 'drag' },
+    ] },
+    { id: 'musica', icon: '♪', name: 'Música y counts', desc: 'Canción, counts, segundos, tempo e imán', steps: [
+      { app: 3, target: '.stage-song', title: 'Subir la canción', text: 'MP3 o M4A, desde Archivos. Queda guardada con la coreo.' },
+      { app: 3, target: '.count-bar', title: 'La barra de counts', text: 'Frases de 8 tiempos. El casillero de color es el momento actual. Tocá uno para ir ahí.', wait: 'count' },
+      { app: 3, target: '.stage-play', title: 'Reproducir', text: 'Play y pausa. La barra de counts sigue a la música.', wait: 'play' },
+      { app: 3, target: '.time-unit', title: 'Counts o segundos', text: 'Si preferís trabajar en segundos, este botón cambia la barra.' },
+      { app: 3, target: '.stage-exit', title: 'Si los counts no caen', text: 'Tocá SALIR, corregí el BPM en la barra de abajo y volvé con MODO ESCENARIO.' },
+      { app: 3, more: true, target: MAS('IMÁN'), title: 'Imán al count', text: 'Con el IMÁN prendido, todo lo que marcás cae justo en un count.' },
+    ] },
+    { id: 'formaciones', icon: '▦', name: 'Formaciones', desc: 'Crear, figuras armadas, borrar y correr', steps: [
+      { app: 3, target: '.stage-formations', title: 'Los cuadros', text: 'Cada cuadro es una formación; el número de abajo es frase·count. Tocá uno para ir a ese momento.' },
+      { app: 3, target: '.stage-formations .add-formation', title: 'Crear', text: 'Copia la formación actual 8 counts después. Si antes tocás otro count, la crea ahí.', wait: 'formation' },
+      { app: 3, target: '.coreus-stage', title: 'Mover', text: 'Arrastrá solo a quien cambia de lugar.', wait: 'drag' },
+      { app: 3, target: RAIL('FORMAS'), title: 'Figuras armadas', text: 'FORMAS arma línea, dos líneas, V, diagonal, círculo o bloque. Abrila, elegí una figura y tocá el escenario para centrarla.', wait: 'preset-open' },
+      { app: 3, place: 'left', target: '.preset-assign', title: 'Quién va a cada lugar', text: 'AUTOMÁTICO: la app manda a cada uno al lugar que le queda más cerca. MANUAL: tocás un número de la figura y después al bailarín (o al revés). Después, APLICAR.', wait: 'preset' },
+      { app: 3, target: '.stage-formations .delete-formation', title: 'Borrar', text: 'La ✕ roja borra la formación en la que estás parado. La primera no se borra: es el arranque.' },
+    ] },
+    { id: 'grupo', icon: '⬚', name: 'Mover a varios y acomodar', desc: 'Lazo, todos, filas, repartir, espejo, 10 cm', steps: [
+      { app: 3, target: RAIL('LAZO'), title: 'Lazo', text: 'Tocá LAZO y dibujá un círculo con el dedo alrededor de varios bailarines.', wait: 'lasso' },
+      { app: 3, target: '.coreus-stage', title: 'Moverlos juntos', text: 'Arrastrá a cualquiera del grupo: se mueven todos manteniendo la distancia.', wait: 'drag' },
+      { app: 3, prep: openIns(() => setInsFine(true)), place: 'left', target: '.precision-pad', title: 'Acomodar', text: 'EN FILA, EN COLUMNA, REPARTIR (misma distancia) y ESPEJAR izquierda↔derecha. Probá uno.', wait: 'arrange' },
+      { app: 3, prep: openIns(() => setInsFine(true)), place: 'left', target: '.precision-pad', title: 'Ajuste fino', text: 'Las flechitas mueven 10 cm. TODOS elige a todo el elenco y ✕ SOLTAR deshace el grupo.' },
+      { app: 3, prep: openIns(() => { clearGroup(); ensureSel(); setInsFine(true); }), place: 'left', target: '.partner-select', title: 'Espejo con pareja', text: 'Elegí una pareja: cuando movés a uno, el otro hace lo mismo del lado opuesto.' },
+      { app: 3, more: true, target: MAS('GRILLA'), title: 'Grilla', text: 'Prendida, todo se pega cada 50 cm. Apagada, se mueve libre de a 10 cm.' },
+    ] },
+    { id: 'recorridos', icon: '〰', name: 'Recorridos', desc: 'Trazo, grabar, suave, curvo y borrar marcas', steps: [
+      { app: 3, target: RAIL('TRAZO'), title: 'Trazo', text: 'Tocá TRAZO, apoyá el dedo en un bailarín y dibujá su camino hasta donde tiene que llegar.', wait: 'trazo' },
+      { app: 3, prep: openIns(ensureSel), place: 'left', target: '.ins-ease', title: 'Suave o lineal', text: 'SUAVE arranca y frena de a poco; LINEAL va a velocidad pareja. Cambia el tramo hacia su próxima marca.' },
+      { app: 3, prep: openIns(ensureSel), place: 'left', target: '.ins-curve', title: 'Curvo o recto', text: 'CURVO hace el tramo en arco. Arrastrá el punto rosa del escenario para darle la forma.' },
+      { app: 3, target: '.rec-btn', title: 'Grabar', text: 'Elegí al bailarín, tocá GRABAR y arrastralo mientras suena la música. Tocá de nuevo para terminar.' },
+      { app: 3, target: '.transport-delete', title: 'Borrar una marca', text: 'Borra la marca del bailarín elegido más cercana al momento actual.' },
+      { app: 3, more: true, target: MAS('SIGUIENTE'), title: 'A dónde va cada uno', text: 'SIGUIENTE muestra con línea punteada el próximo destino de cada bailarín.' },
+    ] },
+    { id: 'transiciones', icon: '⇄', name: 'Transiciones', desc: 'Juntos, canon, ola, choques y momento', steps: [
+      { app: 3, prep: toFormation(1), target: '.stage-formations .open-transition', title: 'Abrir', text: 'Parado en un cuadro (desde el 2), tocá ⇄ TRANSICIÓN para elegir cómo llegan a esa formación.', wait: 'transition-open' },
+      { app: 3, place: 'left', target: '.transition-sheet .trans-modes', title: 'Juntos, canon u ola', text: 'JUNTOS: todos a la vez. CANON: uno detrás del otro. OLA: de izquierda a derecha.' },
+      { app: 3, place: 'left', target: '#trans-counts', title: 'Cuánto tardan', text: 'LLEGAN EN: cuántos counts dura el traslado. En canon u ola también elegís cuánto espera cada uno.' },
+      { app: 3, place: 'left', target: '.trans-apply', title: 'Aplicar', text: 'Tocá APLICAR TRANSICIÓN para que quede guardado.', wait: 'transition' },
+      { app: 3, place: 'left', target: '.trans-cross', title: 'Choques', text: 'Si dos se pasan muy cerca, EVITAR CHOQUES curva los recorridos.' },
+      { app: 3, place: 'left', target: '.trans-later', title: 'Correr la formación', text: '◀ y ▶ mueven la formación un count antes o después. Abajo también la podés borrar.' },
+    ] },
+    { id: 'revisar', icon: '◉', name: 'Revisar la coreo', desc: 'Cruces, vistas, mirada y balance', steps: [
+      { app: 3, target: '.stage-topbar .cross-chip', title: 'Cruces', text: 'Cuando aparece ⚠ CRUCES, tocalo: te lleva al momento en que dos bailarines se pasan demasiado cerca.' },
+      { app: 3, target: '.stage-topbar .view-toggle', title: 'Vistas', text: 'PÚBLICO muestra cómo se ve desde la platea; LIBRE lo gira en 3D. Se edita desde ARRIBA.' },
+      { app: 3, prep: openIns(() => { ensureSel(); setInsFacing(true); }), place: 'left', target: '.ins-facing', title: 'Hacia dónde mira', text: 'Marcá hacia dónde está orientado el bailarín en este momento. Se ve como un abanico en el escenario.' },
+      { app: 3, prep: openIns(ensureSel), place: 'left', target: '.stage-inspector', title: 'El panel', text: 'AHORA es dónde está; PRÓXIMA es cuándo y a dónde va después.' },
+      { app: 3, more: true, target: MAS('BALANCE'), title: 'Balance', text: 'Muestra quién pasa más tiempo adelante, al centro o atrás, para repartir el protagonismo.' },
+    ] },
+    { id: 'luces', icon: '💡', name: 'Luces', desc: 'Spots, flashes y láser en el tiempo', steps: [
+      { app: 3, more: true, target: MAS('LUCES'), title: 'Panel de luces', text: 'LUCES abre la lista de luces de la coreo.' },
+      { app: 3, drawer: 'right', place: 'left', target: '.lights-panel', title: 'Sumar y ubicar', text: 'Sumá spots, flashes o láseres. Elegí una luz y tocá el escenario para ubicarla en ese momento, igual que a un bailarín; la intensidad también se marca en el tiempo.' },
+    ] },
+    { id: 'compartir', icon: '👥', name: 'Guardar y compartir', desc: 'Equipo, modo bailarín, bitácora y archivos', steps: [
+      { app: 3, classic: true, target: '.hdr-team', title: 'Equipo', text: 'Guarda versiones de la pieza en esta tablet. Son las que se abren en MODO BAILARÍN.' },
+      { app: 3, classic: true, target: '.hdr-dancer', title: 'Modo bailarín', text: 'Cada bailarín elige su nombre y ve su count en grande, qué hacer ahora, la frase en loop, más lento y en espejo.' },
+      { app: 3, classic: true, target: '.hdr-bitacora', title: 'Bitácora', text: 'Fechas de ensayos y funciones del show.' },
+      { app: 3, classic: true, target: '.hdr-download', title: 'Pasarla a otra tablet', text: '⬇ DESCARGAR guarda un archivo con la coreo. En la otra tablet se abre con ⬆ IMPORTAR. También sirve de copia de seguridad.' },
+    ] },
+  ];
+  const [tourGuide, setTourGuide] = useState('inicio');
+  const [tourIdx, setTourIdx] = useState(null);
+  const [tourEnd, setTourEnd] = useState(false);
+  const [guidesOpen, setGuidesOpen] = useState(false);
+  const [welcome, setWelcome] = useState(null); // { hasSaved }
+  const [guidesDone, setGuidesDone] = useState(() => { try { return JSON.parse(window.localStorage.getItem('coreus-guides-done') || '[]'); } catch (e) { return []; } });
+  const guideOf = (id) => GUIDES.find((g) => g.id === id) || GUIDES[0];
+  const TOUR = guideOf(tourGuide).steps;
+  const tourSnapRef = useRef(null);
+  const tourIdxRef = useRef(null);
+  const tourWaitRef = useRef(null);
+  tourIdxRef.current = tourIdx;
+  tourWaitRef.current = tourIdx !== null && TOUR[tourIdx] ? TOUR[tourIdx].wait : null;
+  const markWelcomeSeen = () => { try { window.localStorage.setItem('coreus-welcome-seen', '1'); } catch (e) { /* nada */ } };
+  const startTour = (id = 'inicio') => {
+    markWelcomeSeen();
+    if (recording) stopRecordingAndSimplify();
+    if (playing) { setPlaying(false); if (audioRef.current) { try { audioRef.current.pause(); } catch (e) { /* nada */ } } }
+    setWelcome(null); setGuidesOpen(false); setMoreOpen(false); setOpenDrawer(null); setPresetSheet(null); setTransSheet(null); setShowBalance(false); setShowHelp(false);
+    setTool('mover');
+    tourSnapRef.current = { snap: snapshotState(), step, time: currentTimeRef.current };
+    setTourGuide(id);
+    setTourIdx(0);
+  };
+  const markGuideDone = (id) => setGuidesDone((d) => { const n = d.includes(id) ? d : [...d, id]; try { window.localStorage.setItem('coreus-guides-done', JSON.stringify(n)); } catch (e) { /* nada */ } return n; });
+  const finishTour = (completed = false) => { if (completed) markGuideDone(tourGuide); setTourIdx(null); setTransSheet(null); setPresetSheet(null); setMoreOpen(false); setOpenDrawer(null); setTourEnd(true); };
+  const tourNext = () => setTourIdx((i) => { if (i === null) return i; if (i >= TOUR.length - 1) { setTimeout(() => finishTour(true), 0); return i; } return i + 1; });
+  const tourEvent = (name) => {
+    const i = tourIdxRef.current;
+    if (i === null || tourWaitRef.current !== name) return;
+    setTimeout(() => setTourIdx((cur) => (cur === i ? cur + 1 : cur)), 700);
+  };
+  // Si avanzó más allá del último paso por una acción, termina la guía
+  useEffect(() => { if (tourIdx !== null && tourIdx >= TOUR.length) finishTour(true); });
+  // Cada paso lleva a la pantalla que corresponde y prepara lo que hace falta
+  useEffect(() => {
+    if (tourIdx === null || !TOUR[tourIdx]) return;
+    const t = TOUR[tourIdx];
+    if (step !== t.app) setStep(t.app);
+    if (t.app === 3) {
+      if (t.classic && stageFocus) setStageFocus(false);
+      if (!t.classic && !stageFocus) { setStageFocus(true); setInspectorOpen(window.innerWidth >= 1080); }
+    }
+    setMoreOpen(!!t.more);
+    setOpenDrawer(t.drawer && (compact || t.drawer === 'right') ? t.drawer : null);
+    if (t.prep) setTimeout(t.prep, 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tourIdx, tourGuide]);
+  // Ayudas de primera vez: una tarjetita la primera vez que se usa cada herramienta
+  const hintOnce = (key, text) => {
+    if (tourIdxRef.current !== null) return;
+    let seen = [];
+    try { seen = JSON.parse(window.localStorage.getItem('coreus-hints') || '[]'); } catch (e) { /* nada */ }
+    if (seen.includes(key)) return;
+    try { window.localStorage.setItem('coreus-hints', JSON.stringify([...seen, key])); } catch (e) { /* nada */ }
+    setTimeout(() => showToast(text, 'info', null, null, 6500), 350);
+  };
   const togglePlay = () => {
     // iPad/iPhone: el audio tiene que arrancar dentro del mismo toque, no después en un efecto
     const a = audioRef.current;
     if (a && audioUrl) { if (!playing) { try { a.currentTime = currentTime; } catch (e) {} a.play().catch(() => {}); } else a.pause(); }
+    if (!playing) tourEvent('play');
     setPlaying((p) => !p);
   };
   const jumpToCrossing = (i) => {
@@ -1754,8 +2442,9 @@ export default function ChoreographyApp() {
   // instrucciones + timeline (que ahora tiene 2 filas de controles: play/grabar/deshacer y
   // BPM/loop/counts) + paddings. Si esto queda corto, el lienzo se ve empujado y hay que scrollear
   // para verlo completo — mejor pecar de generoso acá.
+  const railTop = 12 + (topH || 52) + 8; // debajo de la barra superior (en vertical ocupa dos filas)
   const tightStage = step === 3 && !stageFocus && mainH > 0 && mainH < 380; // poco alto: se oculta el texto de ayuda bajo el escenario
-  const STAGE_MAX_HEIGHT = mainH > 0 ? `${Math.max(130, Math.min(stageFocus && step === 3 ? 1100 : 850, mainH - (stageFocus && step === 3 ? 196 : (tightStage ? 118 : 152) + (compact && step === 3 ? 44 : 0))))}px` : step === 3 ? 'clamp(220px, calc(100dvh - 470px), 850px)' : 'clamp(260px, calc(100dvh - 330px), 850px)';
+  const STAGE_MAX_HEIGHT = mainH > 0 ? `${Math.max(130, Math.min(stageFocus && step === 3 ? 1100 : 850, mainH - (stageFocus && step === 3 ? railTop + (dockH || 180) + 32 : (tightStage ? 118 : 152) + (compact && step === 3 ? 44 : 0))))}px` : step === 3 ? 'clamp(220px, calc(100dvh - 470px), 850px)' : 'clamp(260px, calc(100dvh - 330px), 850px)';
 
   const StepperNav = (
     <Stepper step={step} setStep={setStep} stageCount={stageElements.length} dancerCount={dancers.length} />
@@ -1815,6 +2504,14 @@ export default function ChoreographyApp() {
           transition: background 120ms, color 120ms;
         }
         .icon-btn:hover { background: #272238; color: #ff8787; }
+        /* Mientras suena, los paneles flotantes dejan el desenfoque (caro de recalcular en cada cuadro) y pasan a fondo casi opaco */
+        .stage-mode.is-playing .stage-dock > div, .stage-mode.is-playing .stage-rail, .stage-mode.is-playing .stage-topbar > div,
+        .stage-mode.is-playing .stage-inspector, .stage-mode.is-playing .stage-inspector-pill, .stage-mode.is-playing .stage-more, .stage-mode.is-playing .tool-chip {
+          backdrop-filter: none !important; -webkit-backdrop-filter: none !important; background: rgba(22, 18, 34, 0.96) !important;
+        }
+        .count-cell.is-current { background: linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6) !important; color: #0a0910 !important; }
+        .count-cell.is-current .cc-f { color: #0a0910 !important; }
+        .count-cell.is-current .cc-m { background: #0a0910 !important; }
         /* Firma visual del diseño: degradé cian→violeta→rosa para títulos de sección y acentos */
         .grad-text {
           background: linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6);
@@ -1865,23 +2562,25 @@ export default function ChoreographyApp() {
                   {saveStatus === 'saving' ? 'GUARDANDO…' : saveStatus === 'error' ? 'ERROR AL GUARDAR' : 'GUARDADO'}
                 </span>
               )}
+              <button onClick={() => setGuidesOpen(true)} className="mono btn header-tutorial" title="Tutorial paso a paso"
+                style={{ background: 'rgba(94,234,212,0.08)', color: '#5eead4', border: '1px solid rgba(94,234,212,0.4)', padding: '6px 10px', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>🎓 TUTORIAL</button>
               {hasArtifactStorage && (
                 <button onClick={() => { setShowTeamPanel((s) => !s); setShowBitacoraPanel(false); setShowHelp(false); if (!showTeamPanel) { refreshTeamProjects(); refreshShows(); } }}
-                  className="mono btn" title="Guardar/abrir proyectos compartidos con el equipo"
+                  className="mono btn hdr-team" title="Guardar/abrir proyectos compartidos con el equipo"
                   style={{ background: showTeamPanel ? 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)' : '#17141f', color: showTeamPanel ? '#170f22' : '#f2e9db', border: '1px solid #272238', padding: '6px 10px', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>
                   👥 EQUIPO
                 </button>
               )}
               {hasArtifactStorage && (
                 <button onClick={() => setAppMode('bailarin')}
-                  className="mono btn" title="Vista simplificada de solo lectura para bailarines"
+                  className="mono btn hdr-dancer" title="Vista simplificada de solo lectura para bailarines"
                   style={{ background: '#17141f', color: '#7dd3fc', border: '1px solid #272238', padding: '6px 10px', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>
                   🩰 MODO BAILARÍN
                 </button>
               )}
               {hasArtifactStorage && (
                 <button onClick={() => { setShowBitacoraPanel((s) => !s); setShowTeamPanel(false); setShowHelp(false); if (!showBitacoraPanel) { refreshShows(); if (currentShowId) setBitacoraShowId(currentShowId); } }}
-                  className="mono btn" title="Fechas de ensayo y presentación del show"
+                  className="mono btn hdr-bitacora" title="Fechas de ensayo y presentación del show"
                   style={{ background: showBitacoraPanel ? 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)' : '#17141f', color: showBitacoraPanel ? '#170f22' : '#f2e9db', border: '1px solid #272238', padding: '6px 10px', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>
                   📅 BITÁCORA
                 </button>
@@ -1890,11 +2589,11 @@ export default function ChoreographyApp() {
                 style={{ background: '#17141f', color: '#8a83a0', border: '1px solid #272238', padding: '6px 10px', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em' }}>
                 ＋ NUEVO
               </button>
-              <button onClick={exportProject} className="mono btn" title="Descargar copia del proyecto (.json)"
+              <button onClick={exportProject} className="mono btn hdr-download" title="Descargar copia del proyecto (.json)"
                 style={{ background: '#17141f', color: '#f2e9db', border: '1px solid #272238', padding: '6px 10px', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em' }}>
                 ⬇ DESCARGAR
               </button>
-              <label className="mono btn" title="Cargar un proyecto desde archivo .json"
+              <label className="mono btn hdr-import" title="Cargar un proyecto desde archivo .json"
                 style={{ background: '#17141f', color: '#f2e9db', border: '1px solid #272238', padding: '6px 10px', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em' }}>
                 ⬆ IMPORTAR
                 <input type="file" accept="application/json" style={{ display: 'none' }}
@@ -1971,7 +2670,7 @@ export default function ChoreographyApp() {
             <button onClick={() => setShowTeamPanel(false)} className="icon-btn" title="Cerrar" style={{ position: 'sticky', top: 0, float: 'right', fontSize: 18, background: '#17141f', zIndex: 2 }}>×</button>
             <div style={{ maxWidth: 900 }}>
               <p className="mono" style={{ fontSize: 10, color: '#8a83a0', margin: '0 0 10px', lineHeight: 1.5, letterSpacing: '0.02em' }}>
-                Estos proyectos son <span style={{ color: '#c084fc' }}>visibles para cualquiera que use este mismo link</span> — es el espacio compartido del equipo, no tu autoguardado personal.
+                Estos proyectos quedan <span style={{ color: '#c084fc' }}>guardados en esta tablet</span>, separados de tu autoguardado, y son los que se abren en MODO BAILARÍN. Para pasarle la pieza a otra tablet usá ⬇ DESCARGAR y del otro lado ⬆ IMPORTAR.
               </p>
               <div style={{ marginBottom: 12 }}>
                 <div className="mono" style={{ fontSize: 9, color: '#8a83a0', marginBottom: 4, letterSpacing: '0.1em' }}>NOTAS GENERALES DE LA PIEZA (las ven los bailarines)</div>
@@ -2179,11 +2878,11 @@ export default function ChoreographyApp() {
           );
         })()}
         {step === 1 && <IntroBanner
-          title="1. Armá tu escenario"
-          text="Empezá acá. Definí las plataformas, tarimas y rampas donde se van a mover tus bailarines. La altura importa: los bailarines heredan la altura del suelo automáticamente. Cuando termines, tocá SIGUIENTE para agregar el equipo." />}
+          title="1 · Escenario"
+          text="Poné las medidas reales y sumá tarimas o rampas si las hay. Después, SIGUIENTE." />}
         {step === 2 && <IntroBanner
-          title="2. Armá el equipo y ubicalos en el escenario"
-          text="Agregá cada bailarín, elegí color, rol (principal/secundario) y velocidad promedio (m/s). Después seleccionalo y tocá el escenario para ubicar su posición de arranque. En el próximo paso te vas a ocupar solo de los movimientos en el tiempo." />}
+          title="2 · Bailarines"
+          text="Sumá a cada bailarín y arrastralo a su lugar de arranque." />}
         {step === 3 && showBalance && balance && (
           <div style={{ position: 'relative', height: 0, zIndex: 70 }}>
             <div className="balance-panel" style={{ position: 'absolute', top: stageFocus ? 70 : 0, left: 0, right: 0, margin: '0 auto', maxWidth: 980, background: '#100e19', border: '1px solid #272238', borderRadius: stageFocus ? 20 : 0, padding: '16px 22px', maxHeight: '74vh', overflowY: 'auto', boxShadow: '0 24px 48px rgba(0,0,0,0.65)' }}>
@@ -2205,9 +2904,30 @@ export default function ChoreographyApp() {
             )}
           </div>
         )}
+        {welcome && tourIdx === null && (
+          <WelcomeModal hasSaved={welcome.hasSaved} onTour={() => startTour('inicio')}
+            onDemo={() => { markWelcomeSeen(); setWelcome(null); loadProjectData(demoProject()); setStep(3); currentTimeRef.current = 0; setCurrentTime(0); setSelected({ type: 'dancer', id: 1 }); showToast('Coreo de ejemplo cargada: tocá los cuadros de abajo y dale ▶', 'ok', null, null, 4000); }}
+            onClose={() => { markWelcomeSeen(); setWelcome(null); }} />
+        )}
+        {guidesOpen && <GuidesMenu guides={GUIDES} done={guidesDone} onPick={(id) => startTour(id)} onClose={() => setGuidesOpen(false)} />}
+        {tourIdx !== null && TOUR[tourIdx] && (
+          <TourCoach step={TOUR[tourIdx]} index={tourIdx} total={TOUR.length}
+            onNext={tourNext} onPrev={() => setTourIdx((i) => Math.max(0, i - 1))} onSkip={() => finishTour(false)} />
+        )}
+        {tourEnd && (
+          <TourEnd guideName={guideOf(tourGuide).name} onMore={() => { setTourEnd(false); setGuidesOpen(true); }} onKeep={() => setTourEnd(false)}
+            onRevert={() => { const t = tourSnapRef.current; setTourEnd(false); if (t) { applySnapshot(t.snap); setStep(t.step); currentTimeRef.current = t.time; setCurrentTime(t.time); } showToast('Volvimos a como estaba antes del tutorial', 'ok', null, null, 2500); }} />
+        )}
+        {step === 3 && transSheet && transitionInfo && (
+          <TransitionSheet info={transitionInfo} sheet={transSheet} setSheet={setTransSheet} label={countLabel}
+            onApply={applyTransition} onAvoid={avoidCollisions} onPlay={() => { const tA = transitionInfo.tA; setTransSheet(null); playFrom(tA); }}
+            onShift={(d) => shiftFormation(transitionInfo.f, d)} onDelete={() => deleteFormation(transitionInfo.f)}
+            onClose={() => setTransSheet(null)} wide={isDesktop || (vpWidth > vpHeight && vpWidth >= 1000)} />
+        )}
         {step === 3 && presetSheet && (
           <PresetSheet sheet={presetSheet} setSheet={setPresetSheet} dancersCount={dancers.length} timeLabel={fmt(currentTime)}
-            onApply={applyPreset} onClose={() => setPresetSheet(null)} wide={isDesktop} />
+            dancers={dancers} mapping={presetMapping()} stats={presetStats} onMode={setPresetMode} onAssign={presetAssign}
+            onApply={applyPreset} onClose={() => setPresetSheet(null)} wide={isDesktop || (vpWidth > vpHeight && vpWidth >= 1000)} />
         )}
         {step === 3 && showHelp && <div style={{ position: 'relative', height: 0, zIndex: 70 }}><div style={{ position: 'absolute', top: 0, left: 0, right: 0, boxShadow: '0 24px 48px rgba(0,0,0,0.65)', }}><HelpPanel onClose={() => setShowHelp(false)} /></div></div>}
 
@@ -2217,7 +2937,7 @@ export default function ChoreographyApp() {
           {step === 1 && (() => {
             const panelContent = (
               <>
-                <div style={{ marginBottom: 16, padding: '10px 12px', background: '#14121f', border: '1px solid #1c1a28', borderRadius: 8 }}>
+                <div className="stage-size" style={{ marginBottom: 16, padding: '10px 12px', background: '#14121f', border: '1px solid #1c1a28', borderRadius: 8 }}>
                   <div className="mono" style={{ fontSize: 10, color: '#8a83a0', letterSpacing: '0.2em', marginBottom: 2, fontWeight: 700 }}>MEDIDAS DEL ESCENARIO</div>
                   <div className="mono" style={{ fontSize: 9, color: '#57516c', marginBottom: 8 }}>cada cuadro de la grilla = 1 metro real</div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -2230,7 +2950,7 @@ export default function ChoreographyApp() {
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                     <div className="mono grad-text" style={{ fontSize: 10, letterSpacing: '0.2em', fontWeight: 700 }}>PANTALLAS · {screens.length}</div>
                     <button onClick={() => { pushHistory(); setScreens([...screens, { id: `sc${Date.now()}`, side: 'back', width: 6, height: 3 }]); }}
-                      className="mono btn" style={{ padding: '4px 8px', background: '#272238', color: '#7dd3fc', border: '1px solid #2a2440', borderRadius: 8, fontSize: 9, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>+ PANTALLA</button>
+                      className="mono btn add-screen" style={{ padding: '4px 8px', background: '#272238', color: '#7dd3fc', border: '1px solid #2a2440', borderRadius: 8, fontSize: 9, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>+ PANTALLA</button>
                   </div>
                   {screens.map((sc) => (
                     <div key={sc.id} style={{ padding: '8px 10px', borderRadius: 8, marginBottom: 5, background: '#14121f', border: '1px solid #1c1a28' }}>
@@ -2258,7 +2978,7 @@ export default function ChoreographyApp() {
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', rowGap: 6, columnGap: 8, marginBottom: 10 }}>
                   <div className="mono grad-text" style={{ fontSize: 11, letterSpacing: '0.2em', fontWeight: 700 }}>PLATAFORMAS · {stageElements.length}</div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                    <button onClick={() => addStageElement('platform')} className="mono btn" style={{ padding: '5px 8px', background: '#272238', color: '#c084fc', border: '1px solid #2a2440', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>+ PLATAFORMA</button>
+                    <button onClick={() => addStageElement('platform')} className="mono btn add-platform" style={{ padding: '5px 8px', background: '#272238', color: '#c084fc', border: '1px solid #2a2440', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>+ PLATAFORMA</button>
                     <button onClick={() => addStageElement('ramp')} className="mono btn" style={{ padding: '5px 8px', background: '#272238', color: '#c084fc', border: '1px solid #2a2440', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>+ RAMPA</button>
                     <button onClick={() => addStageElement('stairs')} className="mono btn" style={{ padding: '5px 8px', background: '#272238', color: '#c084fc', border: '1px solid #2a2440', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>+ ESCALERA</button>
                   </div>
@@ -2274,7 +2994,6 @@ export default function ChoreographyApp() {
                     onBeginEdit={pushHistory}
                     onRemove={() => removeStageElement(el.id)} />
                 ))}
-                <TipBox title="💡 Tip" text="Con la plataforma seleccionada: arrastrá su cuerpo para moverla libremente, o tirá de las manijas de los bordes/esquinas para cambiar su tamaño a mano — funciona aunque esté rotada. Los campos numéricos siguen ahí para ajustes finos." />
               </>
             );
             return (
@@ -2334,7 +3053,7 @@ export default function ChoreographyApp() {
               <>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
                   <div className="mono" style={{ fontSize: 11, color: '#f2e9db', letterSpacing: '0.2em', fontWeight: 700 }}>BAILARINES · {dancers.length}</div>
-                  <button onClick={addDancer} className="mono btn" style={{ padding: '5px 10px', background: '#272238', color: '#c084fc', border: '1px solid #2a2440', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>+ BAILARÍN</button>
+                  <button onClick={addDancer} className="mono btn add-dancer" style={{ padding: '5px 10px', background: '#272238', color: '#c084fc', border: '1px solid #2a2440', borderRadius: 8, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em', fontWeight: 700 }}>+ BAILARÍN</button>
                 </div>
                 {dancers.length === 0 && (
                   <EmptyHint text="Sumá al primer bailarín. Vas a poder configurar su nombre, color, rol y velocidad promedio." />
@@ -2382,7 +3101,10 @@ export default function ChoreographyApp() {
                     <CenitalView svgRef={stageRef} gridCols={gridCols} gridRows={gridRows} pad={pad} maxHeight={STAGE_MAX_HEIGHT}
                       stageElements={stageElements} renderedDancers={renderedDancersAtZero} renderedLights={[]} lights={[]}
                       keyframes={keyframes} currentTime={0} selected={selected?.type === 'dancer' ? selected : null} trail={null}
-                      entityColor={entityColor} flashOverlay={[]} onPoint={handleStep2Point} />
+                      entityColor={entityColor} flashOverlay={[]} onPoint={handleStep2Point}
+                      interactive tool="mover" groupIds={groupActive ? formationIds : []}
+                      onDancerTap={(id) => { if (groupActive && !formationIds.includes(id)) clearGroup(); setSelected({ type: 'dancer', id }); }}
+                      onDancerDragStart={onDancerDragStart} onDancerDragMove={onDancerDragMove} onDancerDragEnd={onDancerDragEnd} />
                   </StageFrame>
                   <p className="mono" style={{ fontSize: 10, color: '#6f688a', marginTop: 10, letterSpacing: '0.05em' }}>
                     Esta es la posición de arranque (t=0). El próximo paso es solo para los trayectos y tiempos.
@@ -2400,7 +3122,7 @@ export default function ChoreographyApp() {
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', rowGap: 6, columnGap: 8, marginBottom: 8 }}>
                     <div className="mono" style={{ fontSize: 10, color: '#8a83a0', letterSpacing: '0.2em' }}>ESCENARIO · {stageElements.length}</div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
-                      <button onClick={() => addStageElement('platform')} className="mono btn" style={{ padding: '2px 6px', background: '#272238', color: '#f2e9db', border: 'none', borderRadius: 6, fontSize: 9, cursor: 'pointer', letterSpacing: '0.1em' }}>+ PLAT</button>
+                      <button onClick={() => addStageElement('platform')} className="mono btn add-platform" style={{ padding: '2px 6px', background: '#272238', color: '#f2e9db', border: 'none', borderRadius: 6, fontSize: 9, cursor: 'pointer', letterSpacing: '0.1em' }}>+ PLAT</button>
                       <button onClick={() => addStageElement('ramp')} className="mono btn" style={{ padding: '2px 6px', background: '#272238', color: '#f2e9db', border: 'none', borderRadius: 6, fontSize: 9, cursor: 'pointer', letterSpacing: '0.1em' }}>+ RAMPA</button>
                       <button onClick={() => addStageElement('stairs')} className="mono btn" style={{ padding: '2px 6px', background: '#272238', color: '#f2e9db', border: 'none', borderRadius: 6, fontSize: 9, cursor: 'pointer', letterSpacing: '0.1em' }}>+ ESCAL</button>
                     </div>
@@ -2486,7 +3208,7 @@ export default function ChoreographyApp() {
             );
 
             const rightPanelContent = (
-              <>
+              <div className="lights-panel">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', rowGap: 6, columnGap: 8, marginBottom: 8 }}>
                   <div className="mono grad-text" style={{ fontSize: 10, letterSpacing: '0.2em', fontWeight: 700 }}>LUCES · {lights.length}</div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
@@ -2516,7 +3238,7 @@ export default function ChoreographyApp() {
                       onRemove={() => removeLight(l.id)} />
                   );
                 })}
-              </>
+              </div>
             );
 
             return (
@@ -2552,13 +3274,26 @@ export default function ChoreographyApp() {
                 )}
 
                 {/* Center — stage */}
-                <main className={stageFocus ? 'stage-mode' : ''} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: stageFocus ? 'center' : 'flex-start',
-                  padding: stageFocus ? `76px ${isDesktop && inspectorOpen ? 280 : 20}px 112px 94px` : '20px',
+                <main className={stageFocus ? `stage-mode${playing ? ' is-playing' : ''}` : ''} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: stageFocus ? 'center' : 'flex-start',
+                  padding: stageFocus ? `${railTop}px ${isDesktop && inspectorOpen ? 280 : 20}px ${(dockH || 180) + 24}px 94px` : '20px',
                   background: stageFocus ? 'radial-gradient(ellipse at 50% 40%, #12101d, #08070c 70%)' : '#08070c', overflowY: 'auto', minHeight: 0, position: 'relative' }} ref={setMainEl}>
                   {!stageFocus && (
                     <div style={{ marginTop: compact ? 44 : 0, display: 'flex', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', columnGap: 10, rowGap: 4, marginBottom: 6 }}>
                       <StageInfo selected={selected} currentTime={currentTime} keyframes={keyframes}
                         dancers={dancers} lights={lights} stageElements={stageElements} interp={interp} />
+                      {viewMode === 'cenital' && (
+                        <div className="classic-tools" style={{ display: 'flex', gap: 4 }}>
+                          {[['lazo', '⬚ LAZO'], ['trazo', '〰 TRAZO']].map(([k, lab]) => (
+                            <button key={k} onClick={() => setTool((t) => (t === k ? 'mover' : k))} className={`mono btn tool-${k}`} aria-pressed={tool === k}
+                              style={{ background: tool === k ? 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)' : '#17141f', color: tool === k ? '#0a0910' : '#cfc7e0', border: '1px solid #2a2440', padding: '6px 10px', borderRadius: 14, fontSize: 10, fontWeight: 700, cursor: 'pointer' }}>{lab}</button>
+                          ))}
+                          <button onClick={() => setGridSnap((v) => !v)} className="mono btn tool-grilla" aria-pressed={gridSnap}
+                            style={{ background: gridSnap ? 'rgba(94,234,212,0.12)' : '#17141f', color: gridSnap ? '#5eead4' : '#8a83a0', border: '1px solid #2a2440', padding: '6px 10px', borderRadius: 14, fontSize: 10, fontWeight: 700, cursor: 'pointer' }}>⊞ GRILLA</button>
+                          {groupActive
+                            ? <button onClick={clearGroup} className="mono btn" style={{ background: '#17141f', color: '#5eead4', border: '1px solid rgba(94,234,212,.5)', padding: '6px 10px', borderRadius: 14, fontSize: 10, fontWeight: 700, cursor: 'pointer' }}>👥 {formationIds.length} · ✕</button>
+                            : <button onClick={selectAllDancers} className="mono btn" style={{ background: '#17141f', color: '#cfc7e0', border: '1px solid #2a2440', padding: '6px 10px', borderRadius: 14, fontSize: 10, fontWeight: 700, cursor: 'pointer' }}>👥 TODOS</button>}
+                        </div>
+                      )}
                       {crossings.length > 0 && (
                         <button onClick={() => jumpToCrossing(crossIdx)} className="mono btn cross-chip"
                           style={{ background: 'rgba(252,211,77,0.08)', color: '#fcd34d', border: '1px solid rgba(252,211,77,0.45)', padding: '5px 10px', borderRadius: 16, fontSize: 10, letterSpacing: '0.05em', fontWeight: 700, cursor: 'pointer' }}>
@@ -2580,7 +3315,12 @@ export default function ChoreographyApp() {
                         onResizeStageElement={(id, patch) => updateStageElement(id, patch)}
                         onBeginStageEdit={pushHistory}
                         onDragCurvePoint={setSegmentCurvePoint} onCurveDragStart={pushHistory}
-                        nextGhosts={nextGhosts} previewSlots={previewSlots} facings={facings} crossNow={crossNow} />
+                        nextGhosts={nextGhosts} previewSlots={previewSlots} facings={facings} crossNow={crossNow}
+                        interactive={!presetSheet} tool={tool} groupIds={groupActive ? formationIds : []}
+                        presetActive={!!presetSheet} presetSel={presetSheet?.sel ?? null} presetSelDancer={presetSheet?.selDancer ?? null} onPresetSlot={onPresetSlot} onPresetDancer={onPresetDancer}
+                        onDancerTap={onDancerTap} onDancerDragStart={onDancerDragStart} onDancerDragMove={onDancerDragMove} onDancerDragEnd={onDancerDragEnd}
+                        onLasso={onLasso} onPathDrawn={onPathDrawn}
+                        onTrazoEmpty={() => showToast('〰 TRAZO: empezá a dibujar apoyando el dedo sobre un bailarín', 'info', null, null, 2600)} />
                     ) : viewMode === 'frontal' ? (
                       <FrontalView svgRef={stageRef} gridCols={gridCols} gridRows={gridRows} pad={pad} maxHeight={STAGE_MAX_HEIGHT}
                         stageElements={stageElements} renderedDancers={renderedDancers}
@@ -2598,7 +3338,9 @@ export default function ChoreographyApp() {
                     )}
                   </StageFrame>
                   <p className="mono" style={{ display: stageFocus || tightStage ? 'none' : 'block', fontSize: 10, color: recording ? '#ff6b6b' : (formationMode ? '#c084fc' : (selected ? '#8a83a0' : '#6f688a')), marginTop: 8, letterSpacing: '0.05em', textAlign: 'center' }}>
-                    {recording
+                    {tool === 'lazo' && !recording ? '⬚ LAZO · rodeá con el mouse o el dedo a los que querés mover juntos'
+                      : tool === 'trazo' && !recording ? '〰 TRAZO · apoyá en un bailarín y dibujá su camino hasta su próxima marca'
+                      : recording
                       ? `🔴 GRABANDO · mantené el mouse apretado y arrastrá sobre el escenario para trazar el recorrido en tiempo real`
                       : formationMode && formationIds.length > 0
                         ? `⛶ MODO FORMACIÓN · click en el escenario mueve a los ${formationIds.length} bailarines elegidos juntos en ${fmt(currentTime)}`
@@ -2615,6 +3357,7 @@ export default function ChoreographyApp() {
                                   ? `MODO FLASH · click dispara flash en ${fmt(currentTime)}`
                                   : `MODO EDICIÓN · click marca posición en ${fmt(currentTime)} · o tocá GRABAR para trazar arrastrando`
                               : 'seleccioná algo del panel para editar'}
+                    {!recording && tool === 'mover' && viewMode === 'cenital' ? ' · arrastrá a cualquier bailarín para moverlo' : ''}
                   </p>
                   {stageFocus && (() => {
                     const selD = selected?.type === 'dancer' ? dancers.find((d) => d.id === selected.id) : null;
@@ -2625,7 +3368,7 @@ export default function ChoreographyApp() {
                     const phraseNow = Math.floor(currentTime / beatSec / 8) + 1;
                     const railBtn = (key, glyph, label, onClick, active = false, color) => (
                       <button key={key} onClick={onClick} className="mono rail-btn" aria-label={label} aria-pressed={active} title={label}
-                        style={{ width: 64, minHeight: 54, padding: '6px 2px', borderRadius: 14, border: 'none', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2,
+                        style={{ width: 64, minHeight: 50, padding: '5px 2px', borderRadius: 14, border: 'none', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2,
                           background: active ? 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)' : 'transparent', color: active ? '#0a0910' : (color || '#f2e9db') }}>
                         <span style={{ fontSize: 18, lineHeight: 1 }}>{glyph}</span>
                         <span style={{ fontSize: 9.5, letterSpacing: '0.02em', fontWeight: 700, opacity: 0.95 }}>{label}</span>
@@ -2634,12 +3377,12 @@ export default function ChoreographyApp() {
                     return (
                       <>
                         {/* Barra superior flotante */}
-                        <div className="stage-topbar" style={{ position: 'absolute', top: 12, left: 12, right: 12, zIndex: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', pointerEvents: 'none' }}>
+                        <div ref={setTopEl} className="stage-topbar" style={{ position: 'absolute', top: 12, left: 12, right: 12, zIndex: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', pointerEvents: 'none' }}>
                           <div style={{ ...GLASS, pointerEvents: 'auto', borderRadius: 24, padding: '9px 16px', display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
                             <span className="mono grad-text" style={{ fontSize: 11, letterSpacing: '0.25em', fontWeight: 700 }}>COREUS</span>
                             <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 220 }}>{songName || 'Pieza sin título'}</span>
                           </div>
-                          <div style={{ ...GLASS, pointerEvents: 'auto', borderRadius: 24, padding: 4, display: 'flex' }}>
+                          <div className="view-toggle" style={{ ...GLASS, pointerEvents: 'auto', borderRadius: 24, padding: 4, display: 'flex' }}>
                             {['cenital', 'frontal', 'libre'].map((v) => (
                               <button key={v} onClick={() => setViewMode(v)} className="mono"
                                 style={{ background: viewMode === v ? 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)' : 'transparent', color: viewMode === v ? '#0a0910' : '#cfc7e0', border: 'none', padding: '8px 14px', borderRadius: 20, fontSize: 10, letterSpacing: '0.12em', cursor: 'pointer', fontWeight: 700 }}>
@@ -2659,27 +3402,49 @@ export default function ChoreographyApp() {
                               🎵 {songName ? songName : 'CANCIÓN'}
                               <input type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.mp4" onChange={onAudioUpload} style={{ display: 'none' }} />
                             </label>
-                            <span className="mono" style={{ fontSize: 10, color: saveStatus === 'error' ? '#ff8787' : '#51cf66', letterSpacing: '0.1em' }}>{saveStatus === 'error' ? '⚠ SIN GUARDAR' : '● GUARDADO'}</span>
+                            <span className="mono save-dot" title={saveStatus === 'error' ? 'Sin guardar' : 'Guardado'} aria-label={saveStatus === 'error' ? 'Sin guardar' : 'Guardado'} style={{ fontSize: saveStatus === 'error' ? 10 : 12, color: saveStatus === 'error' ? '#ff8787' : '#51cf66', letterSpacing: '0.1em' }}>{saveStatus === 'error' ? '⚠ SIN GUARDAR' : '●'}</span>
                             <button onClick={() => { enterStageMode(false); setOpenDrawer(null); }} className="mono btn stage-exit"
                               style={{ background: '#17141f', color: '#f2e9db', border: '1px solid #2a2440', padding: '8px 12px', borderRadius: 18, fontSize: 10, letterSpacing: '0.1em', cursor: 'pointer', fontWeight: 700 }}>⤡ SALIR</button>
                           </div>
                         </div>
 
                         {/* Herramientas a la izquierda */}
-                        <div className="stage-rail" style={{ ...GLASS, position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', zIndex: 6, borderRadius: 22, padding: 4, display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 'calc(100% - 200px)', overflowY: 'auto' }}>
-                          {railBtn('elenco', '☰', 'ELENCO', () => setOpenDrawer('left'), openDrawer === 'left')}
-                          {railBtn('luces', '💡', 'LUCES', () => setOpenDrawer('right'), openDrawer === 'right')}
-                          {railBtn('formas', '✦', 'FORMAS', () => (presetSheet ? setPresetSheet(null) : openPresets()), !!presetSheet)}
-                          {railBtn('fantasma', '◌', 'SIGUIENTE', () => setShowNextGhost((v) => !v), showNextGhost)}
-                          {railBtn('iman', '◆', 'IMÁN', () => setMagnet((v) => !v), magnet)}
-                          {railBtn('balance', '📊', 'BALANCE', () => { setShowBalance((v) => !v); setPresetSheet(null); }, showBalance)}
+                        <div className="stage-rail" style={{ ...GLASS, position: 'absolute', left: 12, top: railTop, zIndex: 6, borderRadius: 22, padding: 4, display: 'flex', flexDirection: 'column', gap: 2, maxHeight: `calc(100% - ${railTop + (dockH || 180) + 24}px)`, overflowY: 'auto' }}>
+                          {railBtn('elenco', '☰', 'ELENCO', () => { setOpenDrawer('left'); setMoreOpen(false); }, openDrawer === 'left')}
+                          {railBtn('lazo', '⬚', 'LAZO', () => { setTool((t) => (t === 'lazo' ? 'mover' : 'lazo')); setPresetSheet(null); setMoreOpen(false); if (!isDesktop && tool !== 'lazo') setInspectorOpen(false); }, tool === 'lazo')}
+                          {railBtn('trazo', '〰', 'TRAZO', () => { setTool((t) => (t === 'trazo' ? 'mover' : 'trazo')); setPresetSheet(null); setMoreOpen(false); if (!isDesktop && tool !== 'trazo') setInspectorOpen(false); }, tool === 'trazo')}
+                          {railBtn('formas', '✦', 'FORMAS', () => { setMoreOpen(false); if (presetSheet) setPresetSheet(null); else openPresets(); }, !!presetSheet)}
                           {railBtn('undo', '↶', 'DESHACER', undo, false, history.length ? '#f2e9db' : '#57516c')}
                           {railBtn('redo', '↷', 'REHACER', redo, false, future.length ? '#f2e9db' : '#57516c')}
+                          {railBtn('mas', '⋯', 'MÁS', () => setMoreOpen((v) => !v), moreOpen)}
                         </div>
+
+                        {moreOpen && (
+                          <div className="stage-more" style={{ ...GLASS, position: 'absolute', left: 88, top: railTop, zIndex: 85, borderRadius: 20, padding: 6, display: 'grid', gridTemplateColumns: 'repeat(3, 64px)', gap: 2, maxHeight: `calc(100% - ${railTop + (dockH || 180) + 24}px)`, overflowY: 'auto' }}>
+                            {railBtn('iman', '◆', 'IMÁN', () => { setMagnet((v) => !v); setMoreOpen(false); }, magnet)}
+                            {railBtn('grilla', '⊞', 'GRILLA', () => { setGridSnap((v) => !v); setMoreOpen(false); showToast(gridSnap ? 'Grilla libre: se mueve de a 10 cm' : 'Imán a la grilla: se pega cada 50 cm', 'info', null, null, 1800); }, gridSnap)}
+                            {railBtn('fantasma', '◌', 'SIGUIENTE', () => { setShowNextGhost((v) => !v); setMoreOpen(false); }, showNextGhost)}
+                            {railBtn('luces', '💡', 'LUCES', () => { hintOnce('luces', '💡 LUCES: sumá una luz, elegila y tocá el escenario para ubicarla en este momento, igual que a un bailarín.'); setOpenDrawer('right'); setMoreOpen(false); }, openDrawer === 'right')}
+                            {railBtn('balance', '📊', 'BALANCE', () => { if (!showBalance) hintOnce('balance', '📊 BALANCE: el mapa muestra dónde estuvo más tiempo el elenco, y las barras quién queda adelante, al centro o atrás.'); setShowBalance((v) => !v); setPresetSheet(null); setMoreOpen(false); }, showBalance)}
+                            {railBtn('tutorial', '🎓', 'TUTORIAL', () => { setMoreOpen(false); setGuidesOpen(true); })}
+                          </div>
+                        )}
+
+                        {/* Aviso de la herramienta activa / grupo elegido */}
+                        {(tool !== 'mover' || groupActive) && (
+                          <div className="mono tool-chip" style={{ ...GLASS, position: 'absolute', top: railTop, left: '50%', transform: 'translateX(-50%)', zIndex: 7, borderRadius: 18, padding: '7px 8px 7px 14px', display: 'flex', alignItems: 'center', gap: 10, fontSize: 10.5, fontWeight: 700, color: tool === 'trazo' ? '#f472b6' : '#5eead4', maxWidth: 'min(520px, calc(100% - 380px))', minWidth: 220 }}>
+                            <span style={{ flex: 1 }}>
+                              {tool === 'lazo' ? '⬚ LAZO · rodeá con el dedo a los que querés mover juntos'
+                                : tool === 'trazo' ? '〰 TRAZO · apoyá el dedo en un bailarín y dibujá su camino hasta su próxima marca'
+                                : `👥 ${formationIds.length} elegidos · arrastrá a cualquiera y se mueven juntos`}
+                            </span>
+                            <button onClick={() => { if (tool !== 'mover') setTool('mover'); else clearGroup(); }} className="icon-btn" aria-label="Cerrar" style={{ fontSize: 14 }}>×</button>
+                          </div>
+                        )}
 
                         {/* Inspector del bailarín seleccionado */}
                         {inspectorOpen ? (
-                          <div className="stage-inspector" style={{ ...GLASS, position: 'absolute', right: 12, top: 76, zIndex: 6, width: 248, borderRadius: 20, padding: 14, display: 'grid', gap: 10, maxHeight: 'calc(100% - 200px)', overflowY: 'auto' }}>
+                          <div className="stage-inspector" style={{ ...GLASS, position: 'absolute', right: 12, top: railTop, zIndex: 6, width: 248, borderRadius: 20, padding: 14, display: 'grid', gap: 10, maxHeight: `calc(100% - ${railTop + (dockH || 180) + 24}px)`, overflowY: 'auto' }}>
                             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                               {selD ? (
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
@@ -2693,18 +3458,29 @@ export default function ChoreographyApp() {
                             {selD ? (
                               <>
                                 <div className="mono" style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '6px 10px', fontSize: 10, color: '#8a83a0', letterSpacing: '0.08em' }}>
-                                  <span>VELOCIDAD</span><b style={{ color: '#f2e9db', textAlign: 'right' }}>{(selD.defaultSpeed || 1.5).toFixed(1)} m/s</b>
-                                  <span>POSICIÓN</span><b style={{ color: '#f2e9db', textAlign: 'right' }}>{selPos ? `${selPos.x.toFixed(1)} · ${selPos.y.toFixed(1)}` : '—'}</b>
-                                  <span>PRÓXIMA</span><b style={{ color: '#f2e9db', textAlign: 'right' }}>{nextK ? `${fmt(nextK.time)}` : 'sin marcas'}</b>
-                                  {nextK && <><span>DESTINO</span><b style={{ color: '#f2e9db', textAlign: 'right' }}>{nextK.x.toFixed(1)} · {nextK.y.toFixed(1)}</b></>}
+                                  <span>AHORA</span><b style={{ color: '#f2e9db', textAlign: 'right' }}>{selPos ? `${selPos.x.toFixed(1)} · ${selPos.y.toFixed(1)}` : '—'}</b>
+                                  <span>PRÓXIMA</span><b style={{ color: '#f2e9db', textAlign: 'right' }}>{nextK ? `${countLabel(nextK.time).replace('frase ', 'fr ').replace(' · count ', '·c')} → ${nextK.x.toFixed(1)} · ${nextK.y.toFixed(1)}` : 'sin marcas'}</b>
                                 </div>
                                 {nextK && (
                                   <div style={{ display: 'flex', gap: 6 }}>
-                                    <button onClick={() => toggleSegmentEase(selD.id, nextK.id)} className="mono" style={{ flex: 1, padding: '8px 6px', borderRadius: 12, fontSize: 10, cursor: 'pointer', fontWeight: 700, background: nextK.ease === 'smooth' ? 'rgba(125,211,252,0.15)' : '#17141f', color: nextK.ease === 'smooth' ? '#7dd3fc' : '#8a83a0', border: '1px solid ' + (nextK.ease === 'smooth' ? 'rgba(125,211,252,.5)' : '#2a2440') }}>{nextK.ease === 'smooth' ? '〜 SUAVE' : '— LINEAL'}</button>
-                                    <button onClick={() => toggleSegmentCurve(selD.id, nextK.id)} className="mono" style={{ flex: 1, padding: '8px 6px', borderRadius: 12, fontSize: 10, cursor: 'pointer', fontWeight: 700, background: typeof nextK.curveX === 'number' ? 'rgba(192,132,252,0.15)' : '#17141f', color: typeof nextK.curveX === 'number' ? '#c084fc' : '#8a83a0', border: '1px solid ' + (typeof nextK.curveX === 'number' ? 'rgba(192,132,252,.5)' : '#2a2440') }}>{typeof nextK.curveX === 'number' ? '◜ CURVO' : '/ RECTO'}</button>
+                                    <button onClick={() => toggleSegmentEase(selD.id, nextK.id)} className="mono ins-ease" style={{ flex: 1, padding: '8px 6px', borderRadius: 12, fontSize: 10, cursor: 'pointer', fontWeight: 700, background: nextK.ease === 'smooth' ? 'rgba(125,211,252,0.15)' : '#17141f', color: nextK.ease === 'smooth' ? '#7dd3fc' : '#8a83a0', border: '1px solid ' + (nextK.ease === 'smooth' ? 'rgba(125,211,252,.5)' : '#2a2440') }}>{nextK.ease === 'smooth' ? '〜 SUAVE' : '— LINEAL'}</button>
+                                    <button onClick={() => toggleSegmentCurve(selD.id, nextK.id)} className="mono ins-curve" style={{ flex: 1, padding: '8px 6px', borderRadius: 12, fontSize: 10, cursor: 'pointer', fontWeight: 700, background: typeof nextK.curveX === 'number' ? 'rgba(192,132,252,0.15)' : '#17141f', color: typeof nextK.curveX === 'number' ? '#c084fc' : '#8a83a0', border: '1px solid ' + (typeof nextK.curveX === 'number' ? 'rgba(192,132,252,.5)' : '#2a2440') }}>{typeof nextK.curveX === 'number' ? '◜ CURVO' : '/ RECTO'}</button>
                                   </div>
                                 )}
-                                <FacingPicker value={facings[selD.id]} onChange={(deg) => setFacingNow(selD.id, deg)} size={32} />
+                                <button onClick={() => setInsFacing((v) => !v)} className="mono ins-section ins-facing" aria-expanded={insFacing}
+                                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'transparent', border: 'none', borderTop: '1px solid #241f36', padding: '8px 0 0', color: '#8a83a0', fontSize: 10, letterSpacing: '0.1em', cursor: 'pointer', textAlign: 'left' }}>
+                                  <span>MIRA HACIA · <b style={{ color: '#f2e9db' }}>{typeof facings[selD.id] === 'number' ? (FACING_LABEL[facings[selD.id]] || `${facings[selD.id]}°`) : 'sin definir'}</b></span><span>{insFacing ? '▾' : '▸'}</span>
+                                </button>
+                                {insFacing && <FacingPicker value={facings[selD.id]} onChange={(deg) => setFacingNow(selD.id, deg)} size={32} />}
+                                <button onClick={() => setInsFine((v) => !v)} className="mono ins-section ins-fine" aria-expanded={insFine || (groupActive && formationIds.length > 1)}
+                                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'transparent', border: 'none', borderTop: '1px solid #241f36', padding: '8px 0 0', color: '#8a83a0', fontSize: 10, letterSpacing: '0.1em', cursor: 'pointer', textAlign: 'left' }}>
+                                  <span>{groupActive && formationIds.length > 1 ? 'ACOMODAR GRUPO' : 'ACOMODAR'} · <b style={{ color: '#f2e9db' }}>filas, espejo, 10 cm</b></span><span>{insFine || (groupActive && formationIds.length > 1) ? '▾' : '▸'}</span>
+                                </button>
+                                {(insFine || (groupActive && formationIds.length > 1)) && (
+                                  <PrecisionPad onNudge={nudge} onArrange={arrangeGroup} groupCount={groupActive ? formationIds.length : 1}
+                                    onSelectAll={selectAllDancers} onClearGroup={clearGroup}
+                                    partnerOptions={dancers.filter((d) => d.id !== selD.id)} partnerId={mirrorPair[selD.id]} onPartner={(id) => setMirrorPartner(selD.id, id)} />
+                                )}
                                 <button onClick={deleteCurrentKeyframe} className="mono btn" style={{ background: '#2a1414', color: '#ff8787', border: '1px solid #4a2222', padding: '8px', borderRadius: 12, fontSize: 10, cursor: 'pointer', letterSpacing: '0.1em' }}>✕ BORRAR MARCA</button>
                                 {deleteFeedback && <span className="mono" style={{ fontSize: 10, color: '#ff8787' }}>{deleteFeedback}</span>}
                               </>
@@ -2714,14 +3490,19 @@ export default function ChoreographyApp() {
                           </div>
                         ) : (
                           <button onClick={() => setInspectorOpen(true)} className="mono stage-inspector-pill"
-                            style={{ ...GLASS, position: 'absolute', right: 12, top: 76, zIndex: 6, borderRadius: 18, padding: '9px 14px', fontSize: 11, fontWeight: 700, color: '#f2e9db', cursor: 'pointer' }}>
+                            style={{ ...GLASS, position: 'absolute', right: 12, top: railTop, zIndex: 6, borderRadius: 18, padding: '9px 14px', fontSize: 11, fontWeight: 700, color: '#f2e9db', cursor: 'pointer' }}>
                             ◂ {selD ? selD.name : 'DETALLE'}
                           </button>
                         )}
 
-                        {/* Reproducción abajo */}
-                        <div className="stage-transport" style={{ ...GLASS, position: 'absolute', left: 12, right: 12, bottom: 12, zIndex: 6, borderRadius: 26, padding: '10px 14px', display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-                          <button onClick={togglePlay} aria-label={playing ? 'Pausa' : 'Reproducir'} title="Barra espaciadora"
+                        {/* Abajo: cuadros de formación + reproducción */}
+                        <div ref={setDockEl} className="stage-dock" style={{ position: 'absolute', left: 12, right: 12, bottom: 12, zIndex: 6, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div className="stage-formations" style={{ ...GLASS, borderRadius: 20, padding: 8 }}>
+                          <FormationBar formations={formations} currentTime={currentTime} gridCols={gridCols} gridRows={gridRows}
+                            onJump={jumpTo} onAdd={addFormation} onTransition={openTransition} onDelete={deleteFormation} showSeconds={timeUnit === 'seg'} />
+                        </div>
+                        <div className="stage-transport" style={{ ...GLASS, borderRadius: 26, padding: '10px 14px', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                          <button onClick={togglePlay} aria-label={playing ? 'Pausa' : 'Reproducir'} title="Barra espaciadora" className="stage-play"
                             style={{ width: 54, height: 54, borderRadius: 27, border: 'none', cursor: 'pointer', fontSize: 18, fontWeight: 800, flexShrink: 0,
                               background: 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)', color: '#0a0910', boxShadow: '0 0 18px rgba(192,132,252,0.45)' }}>{playing ? '❚❚' : '▶'}</button>
                           <div style={{ minWidth: 92 }}>
@@ -2734,7 +3515,7 @@ export default function ChoreographyApp() {
                           </div>
                           <button onClick={toggleRecording}
                             disabled={!selected || selected.type === 'stage' || (selected.type === 'light' && lights.find((l) => l.id === selected.id)?.type === 'flash')}
-                            className="mono" title="Grabar: arrastrá sobre el escenario mientras corre el tiempo"
+                            className="mono rec-btn" title="Grabar: arrastrá sobre el escenario mientras corre el tiempo"
                             style={{ display: 'flex', alignItems: 'center', gap: 6, background: recording ? '#ff5470' : 'rgba(255,84,112,0.08)', color: recording ? '#fff' : '#ff6b81', border: '1px solid ' + (recording ? '#ff5470' : 'rgba(255,84,112,.4)'), padding: '10px 14px', borderRadius: 20, fontSize: 10, letterSpacing: '0.12em', fontWeight: 700, cursor: 'pointer', opacity: (!selected || selected.type === 'stage') ? 0.4 : 1 }}>
                             <span style={{ width: 9, height: 9, borderRadius: recording ? 2 : 5, background: recording ? '#fff' : '#ff6b81' }} />
                             {recording ? 'GRABANDO…' : 'GRABAR'}
@@ -2743,10 +3524,21 @@ export default function ChoreographyApp() {
                             style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'rgba(255,135,135,0.08)', color: '#ff8787', border: '1px solid rgba(255,135,135,.4)', padding: '10px 14px', borderRadius: 20, fontSize: 10, letterSpacing: '0.12em', fontWeight: 700, cursor: 'pointer' }}>
                             ✕ MARCA
                           </button>
-                          <MiniScrub duration={duration} currentTime={currentTime} magnet={magnet} snap={snapToBeat}
-                            marks={selD ? selTrack.map((k) => k.time) : []} color={selD?.color || '#c084fc'}
-                            formationTimes={formations.map((fo) => fo.time)} beatSec={beatSec}
-                            onScrub={(t) => { setPlaying(false); setCurrentTime(t); }} />
+                          {timeUnit === 'counts' ? (
+                            <CountBar duration={duration} currentTime={currentTime} beatSec={beatSec} playing={playing}
+                              formations={formations} marks={selD ? selTrack.map((k) => k.time) : []} color={selD?.color || '#c084fc'}
+                              onJump={(t) => { jumpTo(t); tourEvent('count'); }} />
+                          ) : (
+                            <MiniScrub duration={duration} currentTime={currentTime} magnet={magnet} snap={snapToBeat}
+                              marks={selD ? selTrack.map((k) => k.time) : []} color={selD?.color || '#c084fc'}
+                              formationTimes={formations.map((fo) => fo.time)} beatSec={beatSec}
+                              onScrub={(t) => { setPlaying(false); setCurrentTime(t); }} />
+                          )}
+                          <button onClick={() => setTimeUnit(timeUnit === 'counts' ? 'seg' : 'counts')} className="mono time-unit" title="Cambiar entre counts y segundos"
+                            style={{ padding: '8px 10px', borderRadius: 14, border: '1px solid #2a2440', background: '#17141f', color: '#cfc7e0', fontSize: 9.5, fontWeight: 800, cursor: 'pointer', letterSpacing: '0.08em' }}>
+                            {timeUnit === 'counts' ? '1-8 ⇄ SEG' : 'SEG ⇄ 1-8'}
+                          </button>
+                        </div>
                         </div>
                       </>
                     );
@@ -2884,8 +3676,17 @@ export default function ChoreographyApp() {
                   </button>
                 </div>
                 {showStrip && (
-                  <FormationStrip formations={formations} currentTime={currentTime} gridCols={gridCols} gridRows={gridRows} showCounts={showCounts}
-                    onJump={(t) => { setPlaying(false); setCurrentTime(t); }} />
+                  <div style={{ marginBottom: 8 }}>
+                    <FormationBar formations={formations} currentTime={currentTime} gridCols={gridCols} gridRows={gridRows}
+                      onJump={jumpTo} onAdd={addFormation} onTransition={openTransition} onDelete={deleteFormation} showSeconds={timeUnit === 'seg'} />
+                  </div>
+                )}
+                {timeUnit === 'counts' && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
+                    <CountBar duration={duration} currentTime={currentTime} beatSec={beatSec} playing={playing}
+                      formations={formations} marks={selected?.type === 'dancer' ? (tracks[selected.id] || []).map((k) => k.time) : []}
+                      color={selected?.type === 'dancer' ? (dancers.find((d) => d.id === selected.id)?.color || '#c084fc') : '#c084fc'} onJump={jumpTo} />
+                  </div>
                 )}
                 <Timeline duration={duration} currentTime={currentTime}
                   onScrub={(t) => setCurrentTime(magnet ? snapToBeat(t) : Math.max(0, Math.min(duration, t)))}
@@ -2955,7 +3756,7 @@ function Stepper({ step, setStep, stageCount, dancerCount }) {
     { n: 3, label: 'Movimientos', done: false },
   ];
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+    <div className="stepper" style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
       {steps.map((s, i) => (
         <Fragment key={s.n}>
           {i > 0 && <div style={{ width: 20, height: 1, background: '#2a2440' }} />}
@@ -2985,10 +3786,10 @@ function Stepper({ step, setStep, stageCount, dancerCount }) {
 
 function IntroBanner({ title, text }) {
   return (
-    <div style={{ background: 'linear-gradient(to right, #1a1610, #0a0910)', borderBottom: '1px solid #2a2440', padding: '14px 24px', flexShrink: 0 }}>
-      <div style={{ maxWidth: 1200, margin: '0 auto' }}>
-        <div className="mono" style={{ fontSize: 11, color: '#c084fc', letterSpacing: '0.2em', fontWeight: 700, marginBottom: 4 }}>{title.toUpperCase()}</div>
-        <div style={{ fontSize: 13, color: '#cfc7e0', lineHeight: 1.5, maxWidth: 900 }}>{text}</div>
+    <div className="intro-banner" style={{ background: 'linear-gradient(to right, #17131f, #0a0910)', borderBottom: '1px solid #2a2440', padding: '9px 24px', flexShrink: 0 }}>
+      <div style={{ maxWidth: 1200, margin: '0 auto', display: 'flex', alignItems: 'baseline', gap: 12, flexWrap: 'wrap' }}>
+        <span className="mono" style={{ fontSize: 11, color: '#c084fc', letterSpacing: '0.16em', fontWeight: 700 }}>{title.toUpperCase()}</span>
+        <span style={{ fontSize: 13.5, color: '#cfc7e0', lineHeight: 1.4 }}>{text}</span>
       </div>
     </div>
   );
@@ -2996,7 +3797,7 @@ function IntroBanner({ title, text }) {
 
 function ViewToggleInline({ viewMode, setViewMode }) {
   return (
-    <div style={{ display: 'flex', border: '1px solid #272238', borderRadius: 20, overflow: 'hidden' }}>
+    <div className="view-toggle" style={{ display: 'flex', border: '1px solid #272238', borderRadius: 20, overflow: 'hidden' }}>
       {['cenital', 'frontal', 'libre'].map((v) => (
         <button key={v} onClick={() => setViewMode(v)} className="mono"
           style={{
@@ -3135,43 +3936,6 @@ function FacingPicker({ value, onChange, size = 34 }) {
   );
 }
 
-function FormationStrip({ formations, currentTime, gridCols, gridRows, onJump, showCounts }) {
-  if (!formations.length) {
-    return <p className="mono" style={{ fontSize: 10, color: '#57516c', margin: '0 0 8px' }}>Todavía no hay formaciones: marcá posiciones o usá ✦ FORMACIONES para armar la primera.</p>;
-  }
-  let activeIdx = -1;
-  formations.forEach((f, i) => { if (f.time <= currentTime + 0.05) activeIdx = i; });
-  return (
-    <div className="formation-strip" style={{ display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', paddingBottom: 6, marginBottom: 6, WebkitOverflowScrolling: 'touch' }}>
-      {formations.map((f, i) => {
-        const active = i === activeIdx;
-        return (
-          <Fragment key={f.index}>
-            <button onClick={() => onJump(f.time)} className="mono formation-card" aria-label={`Formación ${f.index}`}
-              style={{ flexShrink: 0, width: 108, padding: 6, borderRadius: 10, cursor: 'pointer', textAlign: 'left',
-                background: active ? 'rgba(192,132,252,0.14)' : '#14121f', border: active ? '2px solid #c084fc' : '1px solid #272238' }}>
-              <svg viewBox={`-0.3 -0.3 ${gridCols + 0.6} ${gridRows + 0.6}`} style={{ width: '100%', display: 'block', background: '#0f0d18', borderRadius: 5 }}>
-                {f.positions.map((p) => p.role === 'principal'
-                  ? <rect key={p.id} x={p.x - 0.42} y={p.y - 0.42} width={0.84} height={0.84} fill={p.color} transform={`rotate(45 ${p.x} ${p.y})`} />
-                  : <circle key={p.id} cx={p.x} cy={p.y} r={0.45} fill={p.color} />)}
-              </svg>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 10 }}>
-                <b style={{ color: active ? '#c084fc' : '#f2e9db' }}>F{f.index}</b>
-                <span style={{ color: '#8a83a0' }}>{showCounts ? `fr${f.phrase}·c${f.count}` : fmt(f.time)}</span>
-              </div>
-            </button>
-            {i < formations.length - 1 && (
-              <div className="mono" style={{ flexShrink: 0, textAlign: 'center', color: '#57516c', fontSize: 9, width: 30 }}>
-                →<br />{f.transitionCounts != null && showCounts ? `${f.transitionCounts}c` : `${(formations[i + 1].time - f.time).toFixed(1)}s`}
-              </div>
-            )}
-          </Fragment>
-        );
-      })}
-    </div>
-  );
-}
-
 function BalancePanel({ balance, dancers, gridCols, gridRows, onClose }) {
   const { heat, maxHeat, per, alerts } = balance;
   const color = (v) => {
@@ -3275,10 +4039,12 @@ function RangeRow({ id, label, value, display, min, max, step, onChange }) {
   );
 }
 
-function PresetSheet({ sheet, setSheet, dancersCount, timeLabel, onApply, onClose, wide }) {
+function PresetSheet({ sheet, setSheet, dancersCount, timeLabel, onApply, onClose, wide, dancers = [], mapping = {}, stats = null, onMode = () => {}, onAssign = () => {} }) {
+  const mode = sheet.mode || 'auto';
+  const segBtn = (active) => ({ flex: 1, padding: '10px 6px', borderRadius: 12, fontSize: 10.5, fontWeight: 800, letterSpacing: '0.06em', cursor: 'pointer', border: '1px solid ' + (active ? 'transparent' : '#2a2440'), background: active ? 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)' : '#17141f', color: active ? '#0a0910' : '#cfc7e0' });
   const style = wide
     ? { position: 'fixed', top: 0, right: 0, bottom: 0, width: 380, borderRadius: '22px 0 0 22px', paddingTop: 'max(18px, env(safe-area-inset-top))', paddingRight: 'max(18px, env(safe-area-inset-right))' }
-    : { position: 'fixed', left: 0, right: 0, bottom: 0, maxHeight: '54vh', borderRadius: '22px 22px 0 0', paddingBottom: 'max(16px, env(safe-area-inset-bottom))' };
+    : { position: 'fixed', left: 0, right: 0, bottom: 0, maxHeight: '42vh', borderRadius: '22px 22px 0 0', paddingBottom: 'max(16px, env(safe-area-inset-bottom))' };
   return (
     <div className="preset-sheet" role="dialog" aria-label="Formaciones rápidas"
       style={{ ...style, ...GLASS, background: 'rgba(20,17,31,0.97)', zIndex: 90, padding: 18, overflowY: 'auto', display: 'grid', gap: 14, alignContent: 'start' }}>
@@ -3287,7 +4053,7 @@ function PresetSheet({ sheet, setSheet, dancersCount, timeLabel, onApply, onClos
         <div>
           <div className="mono grad-text" style={{ fontSize: 11, letterSpacing: '0.15em', fontWeight: 700 }}>✦ FORMACIONES RÁPIDAS</div>
           <div style={{ fontSize: 15, fontWeight: 700, marginTop: 4 }}>{dancersCount} bailarines · se aplica en {timeLabel}</div>
-          <div className="mono" style={{ fontSize: 10, color: '#6f688a', marginTop: 4 }}>Tocá el escenario para mover el centro. Lo punteado es dónde va a quedar cada uno.</div>
+          <div className="mono" style={{ fontSize: 10, color: '#6f688a', marginTop: 4 }}>Tocá un lugar vacío del escenario para mover el centro. Lo punteado es dónde va a quedar cada uno.</div>
         </div>
         <button onClick={onClose} className="icon-btn" title="Cerrar" aria-label="Cerrar formaciones rápidas" style={{ fontSize: 18 }}>×</button>
       </div>
@@ -3300,6 +4066,47 @@ function PresetSheet({ sheet, setSheet, dancersCount, timeLabel, onApply, onClos
         <RangeRow id="preset-spread" label="SEPARACIÓN" value={sheet.spread} display={`${sheet.spread.toFixed(1)} m`} min={0.6} max={2.5} step={0.1} onChange={(v) => setSheet({ ...sheet, spread: v })} />
         <RangeRow id="preset-rot" label="GIRO" value={sheet.rot} display={`${sheet.rot}°`} min={-90} max={90} step={5} onChange={(v) => setSheet({ ...sheet, rot: v })} />
         {sheet.kind === 'v' && <RangeRow id="preset-open" label="APERTURA" value={sheet.open} display={`${sheet.open}°`} min={20} max={140} step={5} onChange={(v) => setSheet({ ...sheet, open: v })} />}
+      </div>
+      <div className="preset-assign" style={{ display: 'grid', gap: 8 }}>
+        <div className="mono" style={{ fontSize: 10, color: '#8a83a0', letterSpacing: '0.12em' }}>QUIÉN VA A CADA LUGAR</div>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button onClick={() => onMode('auto')} className="mono assign-auto" aria-pressed={mode === 'auto'} style={segBtn(mode === 'auto')}>🧲 AUTOMÁTICO</button>
+          <button onClick={() => onMode('manual')} className="mono assign-manual" aria-pressed={mode === 'manual'} style={segBtn(mode === 'manual')}>✋ MANUAL</button>
+        </div>
+        <div className="mono" style={{ fontSize: 10, color: '#8a83a0', lineHeight: 1.45 }}>
+          {mode === 'auto'
+            ? 'Cada uno va al lugar que le queda más cerca: el menor recorrido para todos y sin cruces de más.'
+            : 'Tocá un número de la figura en el escenario y después al bailarín que va ahí (o al revés). También lo podés elegir acá abajo.'}
+        </div>
+        {mode === 'auto' && (
+          <label className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 10.5, color: '#cfc7e0', cursor: 'pointer' }}>
+            <input type="checkbox" className="assign-pin" checked={sheet.pin !== false} onChange={(e) => setSheet({ ...sheet, pin: e.target.checked })} style={{ width: 18, height: 18 }} />
+            ★ El principal va en la punta o adelante al centro
+          </label>
+        )}
+        {mode === 'manual' && (
+          <div className="assign-list" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: 6 }}>
+            {Object.keys(mapping).map(Number).sort((a, b) => a - b).map((slot) => {
+              const who = dancers.find((d) => d.id === mapping[slot]);
+              const selSlot = sheet.sel === slot;
+              return (
+                <label key={slot} className={`mono assign-row${selSlot ? ' is-sel' : ''}`} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 8px', borderRadius: 10, background: selSlot ? 'rgba(94,234,212,0.12)' : '#17141f', border: '1px solid ' + (selSlot ? '#5eead4' : '#2a2440'), fontSize: 10.5, color: '#cfc7e0' }}>
+                  <b style={{ width: 20, color: selSlot ? '#5eead4' : '#f2e9db' }}>{slot + 1}</b>
+                  <span style={{ width: 10, height: 10, borderRadius: 5, background: who?.color || '#57516c', flexShrink: 0 }} />
+                  <select value={who ? who.id : ''} data-slot={slot} onChange={(e) => onAssign(slot, Number(e.target.value))}
+                    style={{ flex: 1, minWidth: 0, background: '#0f0d18', color: '#f2e9db', border: '1px solid #2a2440', borderRadius: 8, padding: '5px 4px', fontSize: 13 }}>
+                    {dancers.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                  </select>
+                </label>
+              );
+            })}
+          </div>
+        )}
+        {stats && (
+          <div className="mono preset-stats" style={{ fontSize: 10, color: '#8a83a0' }}>
+            Recorren <b style={{ color: '#f2e9db' }}>{stats.total.toFixed(1)} m</b> en total · el que más camina: <b style={{ color: '#f2e9db' }}>{stats.far.name} ({stats.far.d.toFixed(1)} m)</b>
+          </div>
+        )}
       </div>
       <button onClick={onApply} disabled={dancersCount === 0} className="mono grad-bg preset-apply"
         style={{ padding: '14px', border: 'none', borderRadius: 14, fontSize: 13, fontWeight: 800, letterSpacing: '0.12em', cursor: 'pointer', color: '#0a0910' }}>
@@ -3343,6 +4150,378 @@ function MiniScrub({ duration, currentTime, onScrub, marks = [], formationTimes 
         <div key={`m${i}`} style={{ position: 'absolute', left: `${(t / duration) * 100}%`, top: '50%', width: 10, height: 10, marginLeft: -5, marginTop: -5, transform: 'rotate(45deg)', background: color, borderRadius: 2 }} />
       ))}
       <div style={{ position: 'absolute', left: `${(currentTime / duration) * 100}%`, top: -5, bottom: -5, width: 3, marginLeft: -1.5, borderRadius: 2, background: '#c084fc', boxShadow: '0 0 8px rgba(192,132,252,0.8)' }} />
+    </div>
+  );
+}
+
+// Línea de tiempo en counts: frases de 8 tiempos con celdas grandes. Tocar un count = ir ahí.
+// Las celdas se dibujan una sola vez (memo); el count actual se marca cambiando una clase, así
+// no se reconstruyen cientos de casilleros en cada cuadro mientras suena la música (iPad).
+const CountCells = React.memo(function CountCells({ total, fKey, mKey, color }) {
+  const fAt = useMemo(() => { const m = {}; fKey.split(',').filter(Boolean).forEach((p) => { const [b, n] = p.split(':'); m[+b] = +n; }); return m; }, [fKey]);
+  const marks = useMemo(() => new Set(mKey.split(',').filter(Boolean).map(Number)), [mKey]);
+  const phrases = Math.ceil(total / 8);
+  return Array.from({ length: phrases }, (_, p) => (
+    <div key={p} className="count-phrase" style={{ flexShrink: 0 }}>
+      <div className="mono" style={{ fontSize: 8.5, color: '#6f688a', letterSpacing: '0.12em', marginBottom: 2, paddingLeft: 2 }}>FRASE {p + 1}</div>
+      <div style={{ display: 'flex', gap: 3 }}>
+        {Array.from({ length: Math.min(8, total - p * 8) }, (_, c) => {
+          const i = p * 8 + c;
+          const fi = fAt[i];
+          return (
+            <div key={c} data-beat={i} role="option" aria-label={`Frase ${p + 1}, count ${c + 1}${fi ? `, formación ${fi}` : ''}`}
+              className={`mono count-cell${fi ? ' has-formation' : ''}${c === 0 ? ' is-one' : ''}`}
+              style={{ position: 'relative', width: 32, height: 36, borderRadius: 9, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', userSelect: 'none',
+                fontSize: c === 0 ? 13 : 11.5, fontWeight: c === 0 ? 800 : 600,
+                background: fi ? 'rgba(94,234,212,0.12)' : (c === 0 ? '#1d1930' : '#141220'),
+                color: c === 0 ? '#f2e9db' : '#8a83a0',
+                border: fi ? '1.5px solid rgba(94,234,212,0.7)' : '1px solid #241f36' }}>
+              {fi && <span className="cc-f" style={{ position: 'absolute', top: 1, left: 3, fontSize: 7.5, fontWeight: 800, color: '#5eead4' }}>F{fi}</span>}
+              {c + 1}
+              {marks.has(i) && <span className="cc-m" style={{ position: 'absolute', bottom: 2, left: '50%', width: 6, height: 6, marginLeft: -3, transform: 'rotate(45deg)', background: color, borderRadius: 1 }} />}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  ));
+});
+
+function CountBar({ duration, currentTime, beatSec, onJump, formations = [], marks = [], color = '#c084fc', playing = false }) {
+  const ref = useRef(null);
+  const total = Math.max(1, Math.min(4000, Math.ceil(duration / beatSec - 1e-6)));
+  const curIdx = Math.max(0, Math.min(total - 1, Math.floor(currentTime / beatSec + 1e-6)));
+  const fKey = formations.map((f) => `${Math.round(f.time / beatSec)}:${f.index}`).join(',');
+  const mKey = marks.map((t) => Math.round(t / beatSec)).join(',');
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const prev = el.querySelector('.count-cell.is-current');
+    const cell = el.querySelector(`[data-beat="${curIdx}"]`);
+    if (prev && prev !== cell) { prev.classList.remove('is-current'); prev.setAttribute('aria-selected', 'false'); }
+    if (!cell) return;
+    cell.classList.add('is-current'); cell.setAttribute('aria-selected', 'true');
+    const l = cell.offsetLeft, w = cell.offsetWidth;
+    if (l < el.scrollLeft + 30 || l + w > el.scrollLeft + el.clientWidth - 30) {
+      const left = Math.max(0, l - el.clientWidth / 3);
+      if (el.scrollTo) el.scrollTo({ left, behavior: playing ? 'auto' : 'smooth' }); else el.scrollLeft = left;
+    }
+  }, [curIdx, playing, total, fKey, mKey]);
+  const onClick = (e) => {
+    const cell = e.target.closest && e.target.closest('[data-beat]');
+    if (!cell) return;
+    onJump(Number(cell.getAttribute('data-beat')) * beatSec);
+  };
+  return (
+    <div ref={ref} className="count-bar" role="listbox" aria-label="Counts" onClick={onClick}
+      style={{ position: 'relative', flex: 1, minWidth: 'min(100%, 360px)', display: 'flex', gap: 8, overflowX: 'auto', overflowY: 'hidden', padding: '2px 2px 4px', WebkitOverflowScrolling: 'touch', scrollbarWidth: 'thin' }}>
+      <CountCells total={total} fKey={fKey} mKey={mKey} color={color} />
+    </div>
+  );
+}
+
+// Las tarjetas se redibujan solo si cambian las formaciones o cuál está activa (no en cada cuadro de la reproducción)
+const FormationCards = React.memo(function FormationCards({ formations, gridCols, gridRows, sectionIdx, exact, showSeconds, jumpRef }) {
+  return (
+    <>
+      {formations.map((f, i) => {
+          const isExact = i === exact, inSection = i === sectionIdx;
+          return (
+            <Fragment key={f.index}>
+              <button data-fidx={i} onClick={() => jumpRef.current(f.time)} className="mono formation-card" aria-label={`Formación ${f.index}`} aria-pressed={isExact}
+                style={{ flexShrink: 0, width: 82, padding: 4, borderRadius: 11, cursor: 'pointer', textAlign: 'left',
+                  background: isExact ? 'rgba(94,234,212,0.16)' : '#14121f', border: isExact ? '2px solid #5eead4' : (inSection ? '1.5px solid rgba(192,132,252,0.6)' : '1px solid #272238') }}>
+                <svg viewBox={`-0.3 -0.3 ${gridCols + 0.6} ${gridRows + 0.6}`} style={{ width: '100%', height: 40, display: 'block', background: '#0f0d18', borderRadius: 6 }} preserveAspectRatio="xMidYMid meet">
+                  {f.positions.map((p) => p.role === 'principal'
+                    ? <rect key={p.id} x={p.x - 0.5} y={p.y - 0.5} width={1} height={1} fill={p.color} transform={`rotate(45 ${p.x} ${p.y})`} />
+                    : <circle key={p.id} cx={p.x} cy={p.y} r={0.55} fill={p.color} />)}
+                </svg>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 3, fontSize: 9.5 }}>
+                  <b style={{ color: isExact ? '#5eead4' : '#f2e9db' }}>F{f.index}</b>
+                  <span style={{ color: '#8a83a0' }}>{showSeconds ? fmt(f.time) : `${f.phrase}·${f.count}`}</span>
+                </div>
+              </button>
+              {i < formations.length - 1 && (
+                <span className="mono" style={{ flexShrink: 0, color: '#57516c', fontSize: 9, width: 26, textAlign: 'center', lineHeight: 1.2 }}>→<br />{f.transitionCounts}c</span>
+              )}
+            </Fragment>
+          );
+        })}
+    </>
+  );
+});
+
+// Cuadros de formación: tocar = ir a esa formación; + FORMACIÓN copia la actual 8 counts después.
+function FormationBar({ formations, currentTime, gridCols, gridRows, onJump, onAdd, onTransition, onDelete, showSeconds = false }) {
+  const ref = useRef(null);
+  const jumpRef = useRef(onJump);
+  jumpRef.current = onJump;
+  let sectionIdx = -1;
+  formations.forEach((f, i) => { if (f.time <= currentTime + 0.05) sectionIdx = i; });
+  const exact = formations.findIndex((f) => Math.abs(f.time - currentTime) < 0.06);
+  useEffect(() => {
+    const el = ref.current;
+    const card = el && el.querySelector(`[data-fidx="${sectionIdx}"]`);
+    if (card && (card.offsetLeft < el.scrollLeft || card.offsetLeft + card.offsetWidth > el.scrollLeft + el.clientWidth)) el.scrollLeft = Math.max(0, card.offsetLeft - 20);
+  }, [sectionIdx]);
+  const ex = exact >= 0 ? formations[exact] : null;
+  return (
+    <div className="formation-bar" style={{ display: 'flex', alignItems: 'stretch', gap: 8, minWidth: 0 }}>
+      <div ref={ref} style={{ position: 'relative', flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 4, overflowX: 'auto', WebkitOverflowScrolling: 'touch', paddingBottom: 2 }}>
+        {formations.length === 0 && <span className="mono" style={{ fontSize: 10, color: '#6f688a' }}>Sin formaciones todavía: ubicá a los bailarines y tocá ＋ FORMACIÓN.</span>}
+        <FormationCards formations={formations} gridCols={gridCols} gridRows={gridRows} sectionIdx={sectionIdx} exact={exact} showSeconds={showSeconds} jumpRef={jumpRef} />
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, flexShrink: 0 }}>
+        <button onClick={onAdd} className="mono add-formation" title="Nueva formación: copia la actual y movés solo a los que cambian"
+          style={{ flex: 1, minHeight: 34, padding: '6px 12px', borderRadius: 12, border: '1.5px solid #5eead4', background: 'rgba(94,234,212,0.10)', color: '#5eead4', fontSize: 10.5, fontWeight: 800, letterSpacing: '0.06em', cursor: 'pointer', whiteSpace: 'nowrap' }}>＋ FORMACIÓN</button>
+        {ex && (
+          <div style={{ display: 'flex', gap: 4 }}>
+            {ex.index > 1 && <button onClick={onTransition} className="mono open-transition" title="Cómo llegan a esta formación"
+              style={{ flex: 1, padding: '6px 8px', borderRadius: 10, border: '1px solid #2a2440', background: '#17141f', color: ex.index === 1 ? '#57516c' : '#c084fc', fontSize: 9.5, fontWeight: 800, cursor: ex.index === 1 ? 'default' : 'pointer', whiteSpace: 'nowrap' }}>⇄ TRANSICIÓN</button>}
+            <button onClick={() => onDelete(ex)} className="mono delete-formation" aria-label={`Borrar formación ${ex.index}`} title="Borrar esta formación"
+              style={{ padding: '6px 9px', borderRadius: 10, border: '1px solid #4a2222', background: '#2a1414', color: '#ff8787', fontSize: 10, fontWeight: 800, cursor: 'pointer' }}>✕</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TransitionSheet({ info, sheet, setSheet, onApply, onAvoid, onPlay, onShift, onDelete, onClose, wide, label }) {
+  const style = wide
+    ? { position: 'fixed', top: 0, right: 0, bottom: 0, width: 380, borderRadius: '22px 0 0 22px', paddingTop: 'max(18px, env(safe-area-inset-top))', paddingRight: 'max(18px, env(safe-area-inset-right))' }
+    : { position: 'fixed', left: 0, right: 0, bottom: 0, maxHeight: '62vh', borderRadius: '22px 22px 0 0', paddingBottom: 'max(16px, env(safe-area-inset-bottom))' };
+  const modes = [
+    { id: 'juntos', name: 'JUNTOS', hint: 'Todos salen y llegan a la vez' },
+    { id: 'canon', name: 'CANON', hint: 'Uno detrás del otro, en el orden del elenco' },
+    { id: 'ola', name: 'OLA', hint: 'De izquierda a derecha del escenario' },
+  ];
+  const counts = Math.min(sheet.counts, info.totalBeats);
+  const btn = (active) => ({ flex: 1, padding: '10px 6px', borderRadius: 12, fontSize: 10.5, fontWeight: 800, letterSpacing: '0.08em', cursor: 'pointer', border: '1px solid ' + (active ? 'transparent' : '#2a2440'), background: active ? 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)' : '#17141f', color: active ? '#0a0910' : '#cfc7e0' });
+  return (
+    <div className="transition-sheet" role="dialog" aria-label="Transición"
+      style={{ ...style, ...GLASS, background: 'rgba(20,17,31,0.97)', zIndex: 90, padding: 18, overflowY: 'auto', display: 'grid', gap: 14, alignContent: 'start' }}>
+      {!wide && <div style={{ width: 56, height: 5, borderRadius: 3, background: '#4a4364', justifySelf: 'center', marginTop: -6 }} />}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+        <div>
+          <div className="mono grad-text" style={{ fontSize: 11, letterSpacing: '0.15em', fontWeight: 700 }}>⇄ TRANSICIÓN F{info.prevF.index} → F{info.f.index}</div>
+          <div style={{ fontSize: 15, fontWeight: 700, marginTop: 4 }}>{info.totalBeats} counts entre una y otra</div>
+          <div className="mono" style={{ fontSize: 10, color: '#6f688a', marginTop: 4 }}>Llegan en {label(info.tB)}</div>
+        </div>
+        <button onClick={onClose} className="icon-btn" title="Cerrar" aria-label="Cerrar transición" style={{ fontSize: 18 }}>×</button>
+      </div>
+      <div className="trans-modes">
+        <div style={{ display: 'flex', gap: 6 }}>
+          {modes.map((m) => <button key={m.id} className={`mono trans-mode trans-${m.id}`} aria-pressed={sheet.mode === m.id} onClick={() => setSheet({ ...sheet, mode: m.id })} style={btn(sheet.mode === m.id)}>{m.name}</button>)}
+        </div>
+        <div className="mono" style={{ fontSize: 10, color: '#8a83a0', marginTop: 6 }}>{modes.find((m) => m.id === sheet.mode)?.hint}</div>
+      </div>
+      <RangeRow id="trans-counts" label="LLEGAN EN" value={counts} display={`${counts} ${counts === 1 ? 'count' : 'counts'}${counts === info.totalBeats ? ' (todo el tramo)' : ''}`} min={1} max={info.totalBeats} step={1} onChange={(v) => setSheet({ ...sheet, counts: v })} />
+      {sheet.mode !== 'juntos' && (
+        <RangeRow id="trans-stagger" label="ENTRE UNO Y OTRO" value={sheet.stagger} display={`${sheet.stagger} ${sheet.stagger === 1 ? 'count' : 'counts'}`} min={0.5} max={4} step={0.5} onChange={(v) => setSheet({ ...sheet, stagger: v })} />
+      )}
+      <label className="mono" style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 11, color: '#cfc7e0', cursor: 'pointer' }}>
+        <input type="checkbox" checked={sheet.smooth} onChange={(e) => setSheet({ ...sheet, smooth: e.target.checked })} style={{ width: 20, height: 20 }} />
+        〜 SUAVE (arrancan y frenan de a poco)
+      </label>
+      <button onClick={onApply} className="mono grad-bg trans-apply" style={{ padding: 14, border: 'none', borderRadius: 14, fontSize: 13, fontWeight: 800, letterSpacing: '0.12em', cursor: 'pointer', color: '#0a0910' }}>APLICAR TRANSICIÓN</button>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: 10, borderRadius: 12, background: info.crossIn.length ? 'rgba(252,211,77,0.08)' : 'rgba(81,207,102,0.08)', border: '1px solid ' + (info.crossIn.length ? 'rgba(252,211,77,0.4)' : 'rgba(81,207,102,0.35)') }}>
+        <span className="mono trans-cross" style={{ flex: 1, fontSize: 11, color: info.crossIn.length ? '#fcd34d' : '#51cf66', fontWeight: 700 }}>
+          {info.crossIn.length ? `⚠ ${info.crossIn.length} ${info.crossIn.length === 1 ? 'choque' : 'choques'} en esta transición` : '✓ Sin choques en esta transición'}
+        </span>
+        {info.crossIn.length > 0 && <button onClick={onAvoid} className="mono trans-avoid" style={{ padding: '8px 10px', borderRadius: 10, border: 'none', background: '#fcd34d', color: '#0a0910', fontSize: 10, fontWeight: 800, cursor: 'pointer' }}>↝ EVITAR CHOQUES</button>}
+      </div>
+      <button onClick={onPlay} className="mono trans-play" style={{ padding: 12, borderRadius: 12, border: '1px solid #2a2440', background: '#17141f', color: '#f2e9db', fontSize: 11, fontWeight: 800, letterSpacing: '0.1em', cursor: 'pointer' }}>▶ VER LA TRANSICIÓN</button>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span className="mono" style={{ fontSize: 10, color: '#8a83a0', letterSpacing: '0.1em', flex: 1 }}>MOMENTO DE F{info.f.index}</span>
+        <button onClick={() => onShift(-1)} className="mono trans-earlier" style={{ padding: '8px 10px', borderRadius: 10, border: '1px solid #2a2440', background: '#17141f', color: '#f2e9db', fontSize: 10, fontWeight: 800, cursor: 'pointer' }}>◀ 1 COUNT</button>
+        <button onClick={() => onShift(1)} className="mono trans-later" style={{ padding: '8px 10px', borderRadius: 10, border: '1px solid #2a2440', background: '#17141f', color: '#f2e9db', fontSize: 10, fontWeight: 800, cursor: 'pointer' }}>1 COUNT ▶</button>
+      </div>
+      <button onClick={onDelete} className="mono" style={{ padding: 10, borderRadius: 12, border: '1px solid #4a2222', background: '#2a1414', color: '#ff8787', fontSize: 10, fontWeight: 800, letterSpacing: '0.1em', cursor: 'pointer' }}>✕ BORRAR FORMACIÓN {info.f.index}</button>
+    </div>
+  );
+}
+
+// Precisión: flechitas de 10 cm, alinear, repartir, espejar, pareja espejo.
+function PrecisionPad({ onNudge, onArrange, groupCount, onSelectAll, onClearGroup, partnerOptions = [], partnerId, onPartner }) {
+  const b = { padding: '8px 4px', borderRadius: 10, border: '1px solid #2a2440', background: '#17141f', color: '#f2e9db', fontSize: 11, fontWeight: 800, cursor: 'pointer', minWidth: 0 };
+  return (
+    <div className="precision-pad" style={{ display: 'grid', gap: 8 }}>
+      <div className="mono" style={{ fontSize: 9.5, color: '#8a83a0', letterSpacing: '0.12em', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <span>{groupCount > 1 ? `GRUPO · ${groupCount}` : 'AJUSTE FINO · 10 cm'}</span>
+        {groupCount > 1
+          ? <button onClick={onClearGroup} className="mono" style={{ ...b, padding: '4px 8px', fontSize: 9.5, color: '#ff8787' }}>✕ SOLTAR</button>
+          : <button onClick={onSelectAll} className="mono select-all" style={{ ...b, padding: '4px 8px', fontSize: 9.5, color: '#5eead4' }}>👥 TODOS</button>}
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
+        <button onClick={() => onNudge(-0.1, 0)} aria-label="Mover 10 cm a la izquierda" className="nudge-left" style={b}>◀</button>
+        <button onClick={() => onNudge(0, -0.1)} aria-label="Mover 10 cm al fondo" className="nudge-up" style={b}>▲</button>
+        <button onClick={() => onNudge(0, 0.1)} aria-label="Mover 10 cm al público" className="nudge-down" style={b}>▼</button>
+        <button onClick={() => onNudge(0.1, 0)} aria-label="Mover 10 cm a la derecha" className="nudge-right" style={b}>▶</button>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 4 }}>
+        <button onClick={() => onArrange('alinH')} className="mono arr-alinH" style={b} title="Todos a la misma altura">─ EN FILA</button>
+        <button onClick={() => onArrange('alinV')} className="mono arr-alinV" style={b} title="Todos en la misma columna">│ EN COLUMNA</button>
+        <button onClick={() => onArrange('repH')} className="mono arr-repH" style={b} title="Misma distancia a lo ancho">↔ REPARTIR</button>
+        <button onClick={() => onArrange('repV')} className="mono arr-repV" style={b} title="Misma distancia a lo hondo">↕ REPARTIR</button>
+        <button onClick={() => onArrange('espejar')} className="mono arr-espejar" style={{ ...b, gridColumn: '1 / -1' }} title="Izquierda ↔ derecha">⇋ ESPEJAR IZQ ↔ DER</button>
+      </div>
+      {partnerOptions.length > 0 && groupCount <= 1 && (
+        <label className="mono" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 9.5, color: '#8a83a0', letterSpacing: '0.08em' }}>
+          ESPEJO CON
+          <select value={partnerId || ''} onChange={(e) => onPartner(e.target.value ? Number(e.target.value) : null)} className="partner-select"
+            style={{ flex: 1, background: '#17141f', color: '#f2e9db', border: '1px solid #2a2440', borderRadius: 8, padding: '6px', fontSize: 12 }}>
+            <option value="">— nadie —</option>
+            {partnerOptions.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </select>
+        </label>
+      )}
+    </div>
+  );
+}
+
+// ===================== Tutorial guiado =====================
+function useTargetRect(selector) {
+  const [rect, setRect] = useState(null);
+  useEffect(() => {
+    if (!selector) { setRect(null); return undefined; }
+    const find = () => {
+      const els = [...document.querySelectorAll(selector)].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 2 && r.height > 2; });
+      if (!els.length) { setRect((r) => (r ? null : r)); return; }
+      const r = els[0].getBoundingClientRect();
+      setRect((o) => (o && Math.abs(o.x - r.x) < 1 && Math.abs(o.y - r.y) < 1 && Math.abs(o.width - r.width) < 1 && Math.abs(o.height - r.height) < 1 ? o : { x: r.x, y: r.y, width: r.width, height: r.height }));
+    };
+    find();
+    const id = setInterval(find, 250);
+    window.addEventListener('resize', find);
+    return () => { clearInterval(id); window.removeEventListener('resize', find); };
+  }, [selector]);
+  return rect;
+}
+
+function TourCoach({ step, index, total, onNext, onPrev, onSkip }) {
+  const rect = useTargetRect(step.target);
+  const cardRef = useRef(null);
+  const [cardH, setCardH] = useState(200);
+  useEffect(() => { if (cardRef.current) setCardH(cardRef.current.offsetHeight); });
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1000, vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const W = Math.min(340, vw - 24), P = 8, GAP = 14;
+  let pos;
+  if (!rect) pos = { left: (vw - W) / 2, top: Math.max(12, (vh - cardH) / 2) };
+  else {
+    const below = rect.y + rect.height + P + GAP, above = rect.y - P - GAP - cardH;
+    const cx = Math.max(12, Math.min(vw - W - 12, rect.x + rect.width / 2 - W / 2));
+    const sideTop = Math.max(12, Math.min(vh - cardH - 12, rect.y));
+    const opts = {
+      below: below + cardH <= vh - 12 ? { left: cx, top: below } : null,
+      above: above >= 12 ? { left: cx, top: above } : null,
+      right: rect.x + rect.width + P + GAP + W <= vw - 12 ? { left: rect.x + rect.width + P + GAP, top: sideTop } : null,
+      left: rect.x - P - GAP - W >= 12 ? { left: rect.x - P - GAP - W, top: sideTop } : null,
+    };
+    const order = step.place === 'left' ? ['left', 'right', 'above', 'below'] : ['below', 'above', 'right', 'left'];
+    pos = order.map((k) => opts[k]).find(Boolean) || { left: vw - W - 12, top: 12 }; // el objetivo ocupa casi toda la pantalla: la tarjeta va a una esquina
+  }
+  return (
+    <>
+      {rect ? (
+        <div className="tour-spot" aria-hidden="true" style={{ position: 'fixed', left: rect.x - P, top: rect.y - P, width: rect.width + P * 2, height: rect.height + P * 2, borderRadius: 16, border: '2px solid #5eead4', boxShadow: '0 0 0 9999px rgba(5,4,10,0.58), 0 0 24px rgba(94,234,212,0.55)', pointerEvents: 'none', zIndex: 300, transition: 'all .25s ease' }} />
+      ) : (
+        <div aria-hidden="true" style={{ position: 'fixed', inset: 0, background: 'rgba(5,4,10,0.58)', pointerEvents: 'none', zIndex: 300 }} />
+      )}
+      <div ref={cardRef} className="tour-card" role="dialog" aria-label={step.title}
+        style={{ position: 'fixed', left: pos.left, top: pos.top, width: W, zIndex: 301, background: 'rgba(22,19,34,0.98)', border: '1px solid rgba(94,234,212,0.45)', borderRadius: 18, padding: '16px 16px 12px', boxShadow: '0 18px 48px rgba(0,0,0,0.6)', color: '#f2e9db', transition: 'top .25s ease, left .25s ease' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <span className="mono" style={{ fontSize: 10, color: '#5eead4', letterSpacing: '0.14em', fontWeight: 700 }}>{index + 1} / {total}</span>
+          <button onClick={onSkip} className="mono tour-skip" style={{ background: 'transparent', border: 'none', color: '#8a83a0', fontSize: 10.5, cursor: 'pointer', padding: 6 }}>Salir del tutorial</button>
+        </div>
+        <div style={{ height: 3, borderRadius: 2, background: '#272238', marginBottom: 12 }}><div style={{ width: `${((index + 1) / total) * 100}%`, height: '100%', borderRadius: 2, background: 'linear-gradient(90deg, #7dd3fc, #c084fc, #f472b6)' }} /></div>
+        <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 6 }}>{step.title}</div>
+        <div style={{ fontSize: 14, lineHeight: 1.5, color: '#cfc7e0' }}>{step.text}</div>
+        {step.wait && <div className="mono tour-try" style={{ marginTop: 10, fontSize: 11, color: '#5eead4', fontWeight: 700 }}>👆 Probalo ahora: sigue solo cuando lo hagas</div>}
+        <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
+          {index > 0 && <button onClick={onPrev} className="mono tour-prev" style={{ padding: '10px 14px', borderRadius: 12, border: '1px solid #2a2440', background: '#17141f', color: '#cfc7e0', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>◀</button>}
+          <button onClick={onNext} className="mono tour-next" style={{ flex: 1, padding: '10px 14px', borderRadius: 12, border: 'none', background: step.wait ? '#17141f' : 'linear-gradient(120deg, #7dd3fc, #c084fc, #f472b6)', color: step.wait ? '#8a83a0' : '#0a0910', fontSize: 11.5, fontWeight: 800, letterSpacing: '0.06em', cursor: 'pointer' }}>
+            {index === total - 1 ? 'TERMINAR' : step.wait ? 'SALTEAR ESTE PASO' : 'SIGUIENTE ▶'}
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function WelcomeModal({ hasSaved, onTour, onDemo, onClose }) {
+  const parts = [['1', 'Escenario', 'medidas y tarimas'], ['2', 'Bailarines', 'quiénes son y dónde arrancan'], ['3', 'Movimientos', 'formaciones al ritmo de la canción']];
+  return (
+    <div className="welcome" role="dialog" aria-label="Bienvenida" style={{ position: 'fixed', inset: 0, zIndex: 320, background: 'rgba(5,4,10,0.78)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+      <div style={{ width: 'min(460px, 100%)', background: '#14111f', border: '1px solid #2a2440', borderRadius: 24, padding: 26, boxShadow: '0 24px 64px rgba(0,0,0,0.6)', color: '#f2e9db' }}>
+        <div className="mono grad-text" style={{ fontSize: 12, letterSpacing: '0.3em', fontWeight: 700 }}>COREUS</div>
+        <div style={{ fontSize: 26, fontWeight: 700, margin: '8px 0 6px', lineHeight: 1.15 }}>{hasSaved ? 'Hay novedades' : 'Bienvenido'}</div>
+        <div style={{ fontSize: 14.5, color: '#cfc7e0', lineHeight: 1.5 }}>{hasSaved ? 'Ahora la coreo se arma por formaciones: arrastrás a los bailarines y la app hace los traslados. Te lo mostramos en 2 minutos.' : 'Armá tu coreo en 3 pasos. Te mostramos cómo en 2 minutos, tocando la app de verdad.'}</div>
+        <div style={{ display: 'grid', gap: 8, margin: '18px 0 20px' }}>
+          {parts.map(([n, t, d]) => (
+            <div key={n} style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <span className="mono" style={{ width: 28, height: 28, borderRadius: 14, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#272238', color: '#c084fc', fontWeight: 700, fontSize: 12, flexShrink: 0 }}>{n}</span>
+              <span style={{ fontSize: 14 }}><b>{t}</b> <span style={{ color: '#8a83a0' }}>· {d}</span></span>
+            </div>
+          ))}
+        </div>
+        <div style={{ display: 'grid', gap: 8 }}>
+          <button onClick={onTour} className="mono grad-bg welcome-tour" style={{ padding: 15, border: 'none', borderRadius: 14, fontSize: 13, fontWeight: 800, letterSpacing: '0.1em', cursor: 'pointer', color: '#0a0910' }}>▶ HACER EL TUTORIAL</button>
+          {!hasSaved && <button onClick={onDemo} className="mono welcome-demo" style={{ padding: 13, borderRadius: 14, border: '1px solid #2a2440', background: '#17141f', color: '#f2e9db', fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', cursor: 'pointer' }}>VER UNA COREO DE EJEMPLO</button>}
+          <button onClick={onClose} className="mono welcome-skip" style={{ padding: 11, borderRadius: 14, border: 'none', background: 'transparent', color: '#8a83a0', fontSize: 12, cursor: 'pointer' }}>{hasSaved ? 'Ahora no' : 'Empezar sin tutorial'}</button>
+        </div>
+        <div className="mono" style={{ fontSize: 10, color: '#6f688a', textAlign: 'center', marginTop: 10 }}>Lo podés volver a ver desde 🎓 TUTORIAL</div>
+      </div>
+    </div>
+  );
+}
+
+function GuidesMenu({ guides, done, onPick, onClose }) {
+  return (
+    <div className="guides-menu" role="dialog" aria-label="Tutoriales" style={{ position: 'fixed', inset: 0, zIndex: 320, background: 'rgba(5,4,10,0.72)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+      <div style={{ width: 'min(560px, 100%)', maxHeight: '92vh', overflowY: 'auto', background: '#14111f', border: '1px solid #2a2440', borderRadius: 24, padding: 22, color: '#f2e9db' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+          <div>
+            <div className="mono grad-text" style={{ fontSize: 11, letterSpacing: '0.2em', fontWeight: 700 }}>🎓 TUTORIAL</div>
+            <div style={{ fontSize: 22, fontWeight: 700, margin: '6px 0 2px' }}>¿Qué querés aprender?</div>
+            <div style={{ fontSize: 13.5, color: '#8a83a0' }}>Cada guía dura un minuto y se practica en la app. Al final podés volver a como estaba.</div>
+          </div>
+          <button onClick={onClose} className="icon-btn guides-close" aria-label="Cerrar" style={{ fontSize: 20 }}>×</button>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))', gap: 8, marginTop: 16 }}>
+          {guides.map((g, i) => {
+            const ok = done.includes(g.id);
+            return (
+              <button key={g.id} onClick={() => onPick(g.id)} className={`guide-item guide-${g.id}`}
+                style={{ gridColumn: i === 0 ? '1 / -1' : undefined, display: 'flex', gap: 12, alignItems: 'center', textAlign: 'left', padding: '12px 14px', borderRadius: 14, cursor: 'pointer', color: '#f2e9db',
+                  background: i === 0 ? 'linear-gradient(120deg, rgba(125,211,252,0.14), rgba(192,132,252,0.14), rgba(244,114,182,0.14))' : '#17141f', border: '1px solid ' + (ok ? 'rgba(81,207,102,0.45)' : '#2a2440') }}>
+                <span style={{ width: 36, height: 36, borderRadius: 18, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#272238', fontSize: 16 }}>{g.icon}</span>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span style={{ display: 'block', fontSize: 14, fontWeight: 700 }}>{g.name}</span>
+                  <span style={{ display: 'block', fontSize: 11.5, color: '#8a83a0', lineHeight: 1.35 }}>{g.desc} · {g.steps.length} pasos</span>
+                </span>
+                {ok && <span className="mono" aria-label="Hecha" style={{ color: '#51cf66', fontWeight: 800 }}>✓</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TourEnd({ onKeep, onRevert, onMore, guideName }) {
+  return (
+    <div className="tour-end" role="dialog" aria-label="Fin del tutorial" style={{ position: 'fixed', inset: 0, zIndex: 320, background: 'rgba(5,4,10,0.72)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+      <div style={{ width: 'min(420px, 100%)', background: '#14111f', border: '1px solid #2a2440', borderRadius: 24, padding: 24, color: '#f2e9db' }}>
+        <div style={{ fontSize: 24, fontWeight: 700, marginBottom: 6 }}>¡Listo!</div>
+        <div style={{ fontSize: 14.5, color: '#cfc7e0', lineHeight: 1.5 }}>Terminaste {guideName ? `“${guideName}”` : 'el tutorial'}. ¿Qué hacemos con lo que tocaste mientras practicabas?</div>
+        <div style={{ display: 'grid', gap: 8, marginTop: 18 }}>
+          <button onClick={onKeep} className="mono grad-bg tour-keep" style={{ padding: 14, border: 'none', borderRadius: 14, fontSize: 12.5, fontWeight: 800, letterSpacing: '0.08em', cursor: 'pointer', color: '#0a0910' }}>QUEDARME CON LO QUE HICE</button>
+          <button onClick={onRevert} className="mono tour-revert" style={{ padding: 12, borderRadius: 14, border: '1px solid #2a2440', background: '#17141f', color: '#f2e9db', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>VOLVER A COMO ESTABA</button>
+          <button onClick={onMore} className="mono tour-more" style={{ padding: 11, borderRadius: 14, border: 'none', background: 'transparent', color: '#5eead4', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>🎓 VER OTRA GUÍA</button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -3582,7 +4761,7 @@ function DancerRow({ d, selected, keyframeCount, showConfig, onSelect, onRename,
   const [editing, setEditing] = useState(false);
   const expanded = selected || showConfig;
   return (
-    <div onClick={onSelect} style={{
+    <div onClick={onSelect} className="dancer-row" style={{
       padding: '10px 12px', borderRadius: 8, marginBottom: 4,
       background: selected ? '#1c1730' : (expanded ? '#14121f' : 'transparent'),
       border: selected ? `1px solid ${d.color}` : '1px solid ' + (expanded ? '#1c1a28' : 'transparent'), cursor: 'pointer',
@@ -3927,8 +5106,86 @@ function StageInfo({ selected, currentTime, keyframes, dancers, lights, stageEle
 
 // ================ STAGE VIEWS ================
 
-function CenitalView({ svgRef, gridCols, gridRows, pad, stageElements, renderedDancers, renderedLights, lights, keyframes, currentTime, selected, trail, entityColor, flashOverlay, onPoint, recording = false, onDragPoint = () => {}, screens = [], allDancerTrails = [], onDragOrigin = () => {}, onOriginDragStart = () => {}, onMoveStageElement = () => {}, onResizeStageElement = () => {}, onBeginStageEdit = () => {}, maxHeight, onDragCurvePoint = () => {}, onCurveDragStart = () => {}, nextGhosts = [], previewSlots = [], facings = {}, crossNow = [] }) {
+function CenitalView({ svgRef, gridCols, gridRows, pad, stageElements, renderedDancers, renderedLights, lights, keyframes, currentTime, selected, trail, entityColor, flashOverlay, onPoint, recording = false, onDragPoint = () => {}, screens = [], allDancerTrails = [], onDragOrigin = () => {}, onOriginDragStart = () => {}, onMoveStageElement = () => {}, onResizeStageElement = () => {}, onBeginStageEdit = () => {}, maxHeight, onDragCurvePoint = () => {}, onCurveDragStart = () => {}, nextGhosts = [], previewSlots = [], facings = {}, crossNow = [], interactive = false, tool = 'mover', groupIds = [], onDancerTap = () => {}, onDancerDragStart = () => {}, onDancerDragMove = () => {}, onDancerDragEnd = () => {}, onLasso = () => {}, onPathDrawn = () => {}, onTrazoEmpty = () => {}, presetActive = false, presetSel = null, onPresetSlot = () => {}, onPresetDancer = () => {}, presetSelDancer = null }) {
   const draggingRef = useRef(false);
+  // ---- Gestos directos: arrastrar un bailarín, lazo y trazo ----
+  const [livePath, setLivePath] = useState(null); // { kind: 'lasso'|'trazo', pts, color }
+  const gestureRef = useRef(null);
+  const rawGrid = (clientX, clientY) => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const pt = svg.createSVGPoint();
+    pt.x = clientX; pt.y = clientY;
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return null;
+    const cur = pt.matrixTransform(ctm.inverse());
+    return { gx: Math.max(-1, Math.min(gridCols + 1, cur.x)), gy: Math.max(-1, Math.min(gridRows + 1, cur.y)) };
+  };
+  const beginGesture = (kind, id, clientX, clientY, isTouch, color) => {
+    if (gestureRef.current) return; // ya hay un gesto en curso (segundo dedo): se ignora
+    const p = rawGrid(clientX, clientY);
+    if (!p) return;
+    gestureRef.current = { kind, id, pts: [p], moved: false, start: p, color };
+    if (kind === 'drag') onDancerDragStart(id, p.gx, p.gy);
+    const move = (x, y) => {
+      const g = gestureRef.current;
+      if (!g) return;
+      const q = rawGrid(x, y);
+      if (!q) return;
+      if (!g.moved && Math.hypot(q.gx - g.start.gx, q.gy - g.start.gy) < 0.18) return;
+      g.moved = true;
+      if (g.kind === 'drag') { onDancerDragMove(q.gx, q.gy); return; }
+      const last = g.pts[g.pts.length - 1];
+      if (Math.hypot(q.gx - last.gx, q.gy - last.gy) >= 0.08) { g.pts.push(q); setLivePath({ kind: g.kind, pts: g.pts.slice(), color: g.color }); }
+    };
+    const onTouchMove = (ev) => { if (ev.touches.length) { ev.preventDefault(); move(ev.touches[0].clientX, ev.touches[0].clientY); } };
+    const onMouseMove = (ev) => move(ev.clientX, ev.clientY);
+    const cleanup = () => {
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', end);
+      window.removeEventListener('touchcancel', end);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', end);
+      activeDragCleanupRef.current = null;
+    };
+    function end() {
+      cleanup();
+      const g = gestureRef.current;
+      gestureRef.current = null;
+      setLivePath(null);
+      if (!g) return;
+      if (g.kind === 'drag') onDancerDragEnd(g.moved);
+      else if (g.kind === 'lasso') { if (!g.moved && g.id != null) onDancerTap(g.id); else onLasso(g.moved ? g.pts : []); }
+      else if (g.kind === 'trazo' && g.moved && g.pts.length > 1) onPathDrawn(g.id, g.pts);
+    }
+    activeDragCleanupRef.current = cleanup;
+    if (isTouch) {
+      window.addEventListener('touchmove', onTouchMove, { passive: false });
+      window.addEventListener('touchend', end);
+      window.addEventListener('touchcancel', end);
+    } else {
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', end);
+    }
+  };
+  const dancerDown = (e, d, isTouch) => {
+    if (presetActive) { e.stopPropagation(); onPresetDancer(d.id); return; } // figura en modo manual: "quién va"
+    if (!interactive || recording) return; // grabando: lo maneja el escenario
+    e.stopPropagation();
+    if (isTouch && e.touches.length > 1) return; // dos dedos: no es un arrastre
+    const pt = isTouch ? e.touches[0] : e;
+    if (!pt) return;
+    if (tool === 'lazo') { beginGesture('lasso', d.id, pt.clientX, pt.clientY, isTouch, '#5eead4'); return; } // sin mover = sumar/sacar del grupo
+    onDancerTap(d.id);
+    beginGesture(tool === 'trazo' ? 'trazo' : 'drag', d.id, pt.clientX, pt.clientY, isTouch, d.color);
+  };
+  // Devuelve true si el toque en el escenario vacío lo toma una herramienta (lazo/trazo)
+  const stageToolDown = (clientX, clientY, isTouch) => {
+    if (!interactive || recording) return false;
+    if (tool === 'lazo') { beginGesture('lasso', null, clientX, clientY, isTouch, '#5eead4'); return true; }
+    if (tool === 'trazo') { onTrazoEmpty(); return true; }
+    return false;
+  };
   // Si el componente se desmonta a mitad de un arrastre (ej: cambiaste de vista/paso con el
   // mouse apretado), esto evita que los listeners de window queden vivos para siempre.
   const activeDragCleanupRef = useRef(null);
@@ -4107,12 +5364,14 @@ function CenitalView({ svgRef, gridCols, gridRows, pad, stageElements, renderedD
   };
 
   return (
-    <svg ref={svgRef}
+    <svg ref={svgRef} className="coreus-stage"
       viewBox={`${-pad} ${-pad} ${gridCols + pad * 2} ${gridRows + pad * 2}`}
-      onMouseDown={(e) => { onPoint(e.clientX, e.clientY); if (recording) startMouseDrag(); }}
+      onMouseDown={(e) => { if (stageToolDown(e.clientX, e.clientY, false)) return; onPoint(e.clientX, e.clientY); if (recording) startMouseDrag(); }}
       onTouchStart={(e) => {
         if (e.touches.length > 0) {
           e.preventDefault();
+          if (e.touches.length > 1 && interactive) return; // dos dedos sobre el escenario: nada
+          if (stageToolDown(e.touches[0].clientX, e.touches[0].clientY, true)) return;
           onPoint(e.touches[0].clientX, e.touches[0].clientY);
           if (recording) startTouchDrag();
         }
@@ -4368,13 +5627,20 @@ function CenitalView({ svgRef, gridCols, gridRows, pad, stageElements, renderedD
       })}
 
       {/* Vista previa de formación rápida: dónde va a quedar cada uno */}
-      {previewSlots.map((g) => (
-        <g key={`prev-${g.id}`} className="preset-preview" pointerEvents="none">
-          {typeof g.fromX === 'number' && <line x1={g.fromX} y1={g.fromY} x2={g.x} y2={g.y} stroke={g.color} strokeWidth={0.03} strokeDasharray="0.08 0.12" opacity={0.6} />}
-          <circle cx={g.x} cy={g.y} r={0.36} fill={g.color} fillOpacity={0.18} stroke={g.color} strokeWidth={0.04} strokeDasharray="0.1 0.07" />
-          <text x={g.x} y={g.y + 0.1} fontSize={0.28} fill={g.color} textAnchor="middle" fontWeight={800} className="sans">{g.name}</text>
-        </g>
-      ))}
+      {previewSlots.map((g) => {
+        const sel = presetSel === g.slot;
+        const pick = (e) => { e.stopPropagation(); onPresetSlot(g.slot); };
+        return (
+          <g key={`prev-${g.id}`} className={`preset-preview${sel ? ' is-sel' : ''}`} data-slot={g.slot} onMouseDown={pick} onTouchStart={pick} style={{ cursor: 'pointer' }}>
+            {typeof g.fromX === 'number' && <line x1={g.fromX} y1={g.fromY} x2={g.x} y2={g.y} stroke={g.color} strokeWidth={0.03} strokeDasharray="0.08 0.12" opacity={0.6} pointerEvents="none" />}
+            <circle cx={g.x} cy={g.y} r={0.62} fill="transparent" />
+            {sel && <circle cx={g.x} cy={g.y} r={0.56} fill="none" stroke="#5eead4" strokeWidth={0.07} className="breathe-sel" />}
+            <circle cx={g.x} cy={g.y} r={0.36} fill={g.color} fillOpacity={0.18} stroke={g.color} strokeWidth={0.04} strokeDasharray="0.1 0.07" />
+            <text x={g.x} y={g.y + 0.1} fontSize={0.28} fill={g.color} textAnchor="middle" fontWeight={800} className="sans" pointerEvents="none">{g.name}</text>
+            <text x={g.x + 0.42} y={g.y - 0.3} fontSize={0.2} fill={sel ? '#5eead4' : '#cfc7e0'} textAnchor="middle" fontWeight={800} className="mono" pointerEvents="none">{g.slot + 1}</text>
+          </g>
+        );
+      })}
 
       {/* Aviso de cruce cerca de este momento */}
       {crossNow.map((c, i) => (
@@ -4390,8 +5656,14 @@ function CenitalView({ svgRef, gridCols, gridRows, pad, stageElements, renderedD
         const r = isPrincipal ? 0.44 : 0.32;
         const isSel = selected?.type === 'dancer' && selected.id === d.id;
         const face = facings[d.id];
+        const inGroup = groupIds.includes(d.id);
         return (
-          <g key={`d-${d.id}`}>
+          <g key={`d-${d.id}`} className={interactive ? 'dancer-hit' : undefined} data-dancer={d.id}
+            onMouseDown={(e) => dancerDown(e, d, false)} onTouchStart={(e) => dancerDown(e, d, true)}
+            style={interactive && !recording ? { cursor: tool === 'trazo' ? 'crosshair' : 'grab' } : undefined}>
+            {interactive && <circle cx={d.pos.x} cy={d.pos.y} r={Math.max(r + 0.28, 0.62)} fill="transparent" />}
+            {presetActive && presetSelDancer === d.id && <circle className="preset-sel-dancer breathe-sel" cx={d.pos.x} cy={d.pos.y} r={r + 0.34} fill="none" stroke="#5eead4" strokeWidth={0.07} pointerEvents="none" />}
+            {inGroup && <circle cx={d.pos.x} cy={d.pos.y} r={r + 0.32} fill="rgba(94,234,212,0.10)" stroke="#5eead4" strokeWidth={0.045} strokeDasharray="0.14 0.08" pointerEvents="none" />}
             {typeof face === 'number' && (() => {
               const a = (face * Math.PI) / 180, sp = 0.5, L = r + 0.55;
               const dir = (ang) => [d.pos.x + Math.sin(ang) * L, d.pos.y + Math.cos(ang) * L];
@@ -4401,7 +5673,7 @@ function CenitalView({ svgRef, gridCols, gridRows, pad, stageElements, renderedD
             {isSel && (
               <>
                 <circle cx={d.pos.x} cy={d.pos.y} r={r + 0.2} fill="none" stroke={d.color} strokeWidth={0.03} opacity={0.55} strokeDasharray="0.12 0.08" />
-                <text x={d.pos.x + r + 0.2} y={d.pos.y - r - 0.05} fontSize={0.22} fill={d.color} className="mono">
+                <text x={d.pos.x + r + 0.2} y={d.pos.y - r - 0.05} fontSize={0.22} fill={d.color} className="mono" pointerEvents="none">
                   {d.pos.x.toFixed(1)}·{d.pos.y.toFixed(1)}{d.z > 0 ? `·h${d.z.toFixed(1)}` : ''}
                 </text>
               </>
@@ -4426,6 +5698,12 @@ function CenitalView({ svgRef, gridCols, gridRows, pad, stageElements, renderedD
           </g>
         );
       })}
+
+      {livePath && livePath.pts.length > 1 && (
+        livePath.kind === 'lasso'
+          ? <polygon className="live-lasso" points={livePath.pts.map((p) => `${p.gx},${p.gy}`).join(' ')} fill="rgba(94,234,212,0.10)" stroke="#5eead4" strokeWidth={0.05} strokeDasharray="0.15 0.1" pointerEvents="none" />
+          : <polyline className="live-trazo" points={livePath.pts.map((p) => `${p.gx},${p.gy}`).join(' ')} fill="none" stroke={livePath.color || '#f472b6'} strokeWidth={0.09} strokeLinecap="round" strokeLinejoin="round" opacity={0.9} pointerEvents="none" />
+      )}
 
       {flashOverlay.map((f, i) => (
         <rect key={i} x={0} y={0} width={gridCols} height={gridRows}
@@ -5371,9 +6649,7 @@ function DancerModeApp({ onExit }) {
     if (time >= sorted[sorted.length - 1].time) return { ...sorted[sorted.length - 1] };
     for (let i = 0; i < sorted.length - 1; i++) {
       if (time >= sorted[i].time && time <= sorted[i + 1].time) {
-        const span = sorted[i + 1].time - sorted[i].time || 1;
-        let t = (time - sorted[i].time) / span;
-        if (sorted[i + 1].ease === 'smooth') t = t * t * (3 - 2 * t);
+        const t = segProgress(sorted[i], sorted[i + 1], time);
         if (typeof sorted[i + 1].curveX === 'number' && typeof sorted[i + 1].curveY === 'number') {
           return bezierPoint(sorted[i].x, sorted[i].y, sorted[i + 1].curveX, sorted[i + 1].curveY, sorted[i + 1].x, sorted[i + 1].y, t);
         }
